@@ -1,0 +1,1934 @@
+#!/usr/bin/env python3
+"""
+AuraSync Hub - Local USB HID Bridge Server
+Listens on http://127.0.0.1:8765 and connects the AuraSync Hub web UI directly
+to attached USB HID keyboards and laptop 4-zone/white backlights.
+
+Endpoints:
+  GET  /api/status            -> Hardware connection status, active mode, brightness
+  GET  /api/layout            -> Detected device key/LED index layout
+  GET  /api/preview           -> Live per-key RGB snapshot matching physical hardware
+  POST /api/mode              -> Switch mode & parameters (keybloom, ambilight, visualizer, banner, custom, off)
+  POST /api/custom-keys       -> Set per-key custom hex colors { keys: { "0": "#RRGGBB", ... }, brightness: 100 }
+  GET/POST /api/loq-calibration
+  GET/POST /api/external-calibration
+  POST /api/laptop-capability -> Override auto-detected RGB vs white-backlit laptop capability
+  POST /api/reset             -> Stop streaming & restore hardware default lighting
+"""
+
+import atexit
+import ctypes
+from ctypes import wintypes
+import json
+import math
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import hid
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+# When launched silently via pythonw.exe on Windows, sys.stdout/sys.stderr are None;
+# attach a small local log file so print() in any driver module never raises AttributeError.
+if sys.stdout is None or sys.stderr is None:
+    try:
+        _log_path = os.path.join(BASE_DIR, "aurasync_bridge.log")
+        _log_fh = open(_log_path, "w", encoding="utf-8", buffering=1)
+        if sys.stdout is None:
+            sys.stdout = _log_fh
+        if sys.stderr is None:
+            sys.stderr = _log_fh
+    except Exception:
+        pass
+
+from screen_sync import (
+    EVISION_MAP,
+    EVISION_USAGE_PAGE,
+    EVISION_V2_MATRIX,
+    EVISION_VID,
+    EVISION_98_PID,
+    NA,
+    AudioBeatTracker,
+    Evision98Keyboard,
+    apply_color_modulation,
+)
+from keybloom_engine import (
+    adjust_saturation,
+    increase_brightness,
+    interpolate_color_hsv,
+)
+from audio_visualizer import BeatOnsetTracker, get_beat_bar_color
+from text_banner import GIANT_LETTERS
+from trimode_matrix import (
+    KEY_ID_TO_SWARM_MATRIX,
+    TriMode75Keyboard,
+    SWARM_KEY_GRID,
+    find_swarm_device,
+)
+from lenovo_loq_rgb import (
+    CALIBRATION_PRESETS,
+    LenovoLOQKeyboard,
+    WhiteBacklitLaptopKeyboard,
+    _probe_energy_white_backlight,
+    calibrate_zone_rgb,
+    detect_laptop_backlight_capability,
+    find_loq_rgb_device,
+    load_calibration,
+    load_laptop_capability_override,
+    save_calibration,
+    save_laptop_capability_override,
+)
+
+EXTERNAL_CALIBRATION_PATH = os.path.join(BASE_DIR, "external_calibration.json")
+EXTERNAL_CALIBRATION_PRESETS = {
+    "vivid":            {"rGain": 1.00, "gGain": 0.96, "bGain": 1.00, "gamma": 1.35, "saturation": 1.35},
+    "deep_purple_blue": {"rGain": 1.00, "gGain": 0.84, "bGain": 1.00, "gamma": 1.35, "saturation": 1.42},
+    "ultra_neon":       {"rGain": 1.00, "gGain": 0.90, "bGain": 1.00, "gamma": 1.55, "saturation": 1.55},
+    "warm_balanced":    {"rGain": 1.00, "gGain": 0.90, "bGain": 0.86, "gamma": 1.35, "saturation": 1.25},
+    "raw":              {"rGain": 1.00, "gGain": 1.00, "bGain": 1.00, "gamma": 1.00, "saturation": 1.00},
+}
+DEFAULT_EXTERNAL_CALIBRATION = dict(EXTERNAL_CALIBRATION_PRESETS["vivid"])
+
+FONT_6X5 = {
+    'A': ["01110","10001","11111","10001","10001","10001"],
+    'B': ["11110","10001","11110","10001","10001","11110"],
+    'C': ["01111","10000","10000","10000","10000","01111"],
+    'D': ["11110","10001","10001","10001","10001","11110"],
+    'E': ["11111","10000","11110","10000","10000","11111"],
+    'F': ["11111","10000","11110","10000","10000","10000"],
+    'G': ["01111","10000","10011","10001","10001","01111"],
+    'H': ["10001","10001","11111","10001","10001","10001"],
+    'I': ["11111","00100","00100","00100","00100","11111"],
+    'J': ["00111","00010","00010","00010","10010","01100"],
+    'K': ["10001","10010","11100","10010","10001","10001"],
+    'L': ["10000","10000","10000","10000","10000","11111"],
+    'M': ["10001","11011","10101","10001","10001","10001"],
+    'N': ["10001","11001","10101","10011","10001","10001"],
+    'O': ["01110","10001","10001","10001","10001","01110"],
+    'P': ["11110","10001","11110","10000","10000","10000"],
+    'Q': ["01110","10001","10001","10101","10010","01101"],
+    'R': ["11110","10001","11110","10100","10010","10001"],
+    'S': ["01111","10000","01110","00001","00001","11110"],
+    'T': ["11111","00100","00100","00100","00100","00100"],
+    'U': ["10001","10001","10001","10001","10001","01110"],
+    'V': ["10001","10001","10001","10001","01010","00100"],
+    'W': ["10001","10001","10001","10101","11011","10001"],
+    'X': ["10001","01010","00100","00100","01010","10001"],
+    'Y': ["10001","01010","00100","00100","00100","00100"],
+    'Z': ["11111","00010","00100","01000","10000","11111"],
+    '0': ["01110","10011","10101","11001","10001","01110"],
+    '1': ["00100","01100","00100","00100","00100","01110"],
+    '2': ["01110","10001","00010","00100","01000","11111"],
+    '3': ["11110","00001","01110","00001","00001","11110"],
+    '4': ["10010","10010","11111","00010","00010","00010"],
+    '5': ["11111","10000","11110","00001","00001","11110"],
+    '6': ["01110","10000","11110","10001","10001","01110"],
+    '7': ["11111","00001","00010","00100","01000","01000"],
+    '8': ["01110","10001","01110","10001","10001","01110"],
+    '9': ["01110","10001","01111","00001","00001","01110"],
+    ' ': ["00000","00000","00000","00000","00000","00000"],
+    '!': ["00100","00100","00100","00100","00000","00100"],
+    '-': ["00000","00000","11111","00000","00000","00000"],
+}
+
+
+def hex_to_rgb(hex_str):
+    s = str(hex_str).strip().lstrip("#")
+    if len(s) != 6:
+        return (0, 0, 0)
+    try:
+        return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+    except ValueError:
+        return (0, 0, 0)
+
+
+ALLOWED_MODES = frozenset({"keybloom", "ambilight", "visualizer", "banner", "custom", "off"})
+ALLOWED_DEVICE_PREFS = frozenset({"auto", "evision_98", "trimode_75", "lenovo_loq", "all"})
+MAX_BODY_BYTES = 65536
+DEFAULT_ALLOWED_ORIGINS = frozenset({
+    "http://127.0.0.1:5179",
+    "http://localhost:5179",
+    "http://127.0.0.1:4173",
+    "http://localhost:4173",
+    "http://127.0.0.1:3000",
+    "http://localhost:3000",
+})
+
+
+def _get_allowed_origins():
+    extra = os.environ.get("AURASYNC_ALLOWED_ORIGINS", "").strip()
+    if not extra:
+        return DEFAULT_ALLOWED_ORIGINS
+    custom = {o.strip().rstrip("/") for o in extra.split(",") if o.strip()}
+    return DEFAULT_ALLOWED_ORIGINS | custom
+
+
+def _clamp_float(val, lo, hi, default):
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(f):
+        return default
+    return max(lo, min(hi, f))
+
+
+def _clamp_int(val, lo, hi, default):
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(f):
+        return default
+    return max(lo, min(hi, int(round(f))))
+
+
+def _sanitize_params(mode, raw_params):
+    if not isinstance(raw_params, dict):
+        return {}
+    p = {}
+    if mode == "keybloom":
+        zm = str(raw_params.get("zoneMode", "21_columns"))
+        p["zoneMode"] = zm if zm in ("21_columns", "5_zones", "7_zones", "2d_grid") else "21_columns"
+        p["brightnessFactor"] = _clamp_float(raw_params.get("brightnessFactor"), 1.0, 10.0, 5.0)
+        p["saturationFactor"] = _clamp_float(raw_params.get("saturationFactor"), 1.0, 8.0, 6.5)
+        p["colorChangeThreshold"] = _clamp_float(raw_params.get("colorChangeThreshold"), 0.01, 0.25, 0.04)
+        p["debounceDurationMs"] = _clamp_int(raw_params.get("debounceDurationMs"), 20, 2000, 250)
+        p["transitionSteps"] = _clamp_int(raw_params.get("transitionSteps"), 1, 30, 8)
+        p["transitionDelayMs"] = _clamp_int(raw_params.get("transitionDelayMs"), 0, 100, 12)
+    elif mode == "ambilight":
+        sm = str(raw_params.get("subMode", "gamer-music"))
+        p["subMode"] = sm if sm in ("gamer-music", "ambient") else "gamer-music"
+        p["vibrance"] = _clamp_float(raw_params.get("vibrance"), 1.0, 5.0, 3.0)
+        p["gamma"] = _clamp_float(raw_params.get("gamma"), 0.3, 1.5, 0.65)
+        p["minBright"] = _clamp_int(raw_params.get("minBright"), 0, 150, 80)
+        p["smoothFactor"] = _clamp_float(raw_params.get("smoothFactor"), 0.05, 1.0, 0.70)
+        p["fps"] = _clamp_int(raw_params.get("fps"), 10, 20, 15)
+        p["audioPump"] = bool(raw_params.get("audioPump", True))
+    elif mode == "visualizer":
+        ef = str(raw_params.get("effect", "beat-bars"))
+        th = str(raw_params.get("theme", "dj"))
+        p["effect"] = ef if ef in ("beat-bars", "v-beat", "pulse-all") else "beat-bars"
+        p["theme"] = th if th in ("dj", "neon", "fire", "ice", "custom") else "dj"
+        p["sensitivity"] = _clamp_float(raw_params.get("sensitivity"), 0.2, 5.0, 1.4)
+        p["decay"] = _clamp_float(raw_params.get("decay"), 0.3, 0.99, 0.85)
+        p["peakCaps"] = bool(raw_params.get("peakCaps", True))
+        p["customColor1"] = str(raw_params.get("customColor1", "#FF0080"))[:7]
+        p["customColor2"] = str(raw_params.get("customColor2", "#00E5FF"))[:7]
+    elif mode == "banner":
+        st = str(raw_params.get("style", "scroll"))
+        cm = str(raw_params.get("colorMode", "rainbow"))
+        p["text"] = str(raw_params.get("text", "AURASYNC")).upper()[:32] or "AURASYNC"
+        p["style"] = st if st in ("scroll", "giant") else "scroll"
+        p["colorMode"] = cm if cm in ("rainbow", "solid", "gradient") else "rainbow"
+        p["color1"] = str(raw_params.get("color1", "#FF0080"))[:7]
+        p["color2"] = str(raw_params.get("color2", "#00E5FF"))[:7]
+        p["speed"] = _clamp_float(raw_params.get("speed"), 1.0, 30.0, 10.0)
+        p["spacing"] = _clamp_int(raw_params.get("spacing"), 1, 5, 1)
+    return p
+
+
+# =============================================================================
+# HARDWARE LED MATRIX MAPPING (Strictly 128 LEDs = 384 bytes)
+# NEVER write > 384 bytes: offsets >= 384 overflow into MCU key-matrix RAM!
+# =============================================================================
+EVISION_LED_STRIDE = 8
+EVISION_BUF_LEDS = 128
+
+# Map cols 0..15 with col * 8 + row (rows 0..5), aligned to EVision 98 physical keys
+KEY_ID_TO_LED = {}
+for _r in range(6):
+    for _c in range(16):
+        _kid = EVISION_V2_MATRIX[_r][_c]
+        if _kid != NA and _kid not in (87, 103):
+            _led = _c * EVISION_LED_STRIDE + _r
+            if _led < EVISION_BUF_LEDS:
+                KEY_ID_TO_LED[_kid] = _led
+
+# Verified physical bottom row & arrow cluster overrides:
+KEY_ID_TO_LED[97] = 9 * 8 + 5    # RAlt = 77
+KEY_ID_TO_LED[98] = 10 * 8 + 5   # Fn   = 85
+KEY_ID_TO_LED[99] = 11 * 8 + 5   # RCtrl = 93
+KEY_ID_TO_LED[100] = 12 * 8 + 5  # Left = 101
+KEY_ID_TO_LED[101] = 13 * 8 + 5  # Down = 109
+KEY_ID_TO_LED[102] = 14 * 8 + 5  # Right = 117
+KEY_ID_TO_LED[88] = 13 * 8 + 4   # Up = 108 (directly above Down)
+
+# Collect ALL free LED indices inside 0..127 (all 32 row-6/7 slots + unused col 14/15 slots)
+_USED_LEDS = set(KEY_ID_TO_LED.values())
+_FREE_LEDS = [i for i in range(EVISION_BUF_LEDS) if i not in _USED_LEDS]
+
+# Assign every remaining physical key (PgUp=15, PgDn=32, Numpad 33..36, 54..57, 72..74, 89..92, 104, 105)
+_NUMPAD_AND_NAV_IDS = [15, 32, 33, 34, 35, 36, 54, 55, 56, 57, 72, 73, 74, 89, 90, 91, 92, 104, 105]
+# Prefer row 6/7 slots starting from col 6..15, then col 0..5, then remaining unused slots
+_ORDERED_FREE = (
+    [c * 8 + r for c in range(6, 16) for r in (6, 7) if (c * 8 + r) in _FREE_LEDS]
+    + [i for i in _FREE_LEDS if (i % 8) < 6 or i // 8 < 6]
+)
+for _idx, _kid in enumerate(_NUMPAD_AND_NAV_IDS):
+    if _kid not in KEY_ID_TO_LED and _idx < len(_ORDERED_FREE):
+        KEY_ID_TO_LED[_kid] = _ORDERED_FREE[_idx]
+
+# Precompute reverse lookup for spatial filling of any unused 0..127 slots during full-board modes
+LED_TO_COL_ROW = {}
+for _r in range(6):
+    for _c in range(21):
+        _kid = EVISION_V2_MATRIX[_r][_c]
+        if _kid in KEY_ID_TO_LED:
+            LED_TO_COL_ROW[KEY_ID_TO_LED[_kid]] = (_c, _r)
+if 32 in KEY_ID_TO_LED:
+    LED_TO_COL_ROW[KEY_ID_TO_LED[32]] = (17, 0)
+_UNMAPPED_LEDS = [i for i in range(EVISION_BUF_LEDS) if i not in LED_TO_COL_ROW]
+VALID_CUSTOM_KEY_IDS = set(KEY_ID_TO_LED) | set(KEY_ID_TO_SWARM_MATRIX)
+
+
+class SafeScreenSampler:
+    """Thread-safe, UAC/resolution-change resilient GDI screen sampler."""
+    def __init__(self, cols=21, rows=6):
+        self.cols = cols
+        self.rows = rows
+        self.user32 = ctypes.windll.user32
+        self.gdi32 = ctypes.windll.gdi32
+        self.hdesk = None
+        self.hdc_screen = 0
+        self.hdc_mem = 0
+        self.hbm = 0
+        self.old_bm = 0
+        self.sw = 0
+        self.sh = 0
+        self.p_bits = ctypes.c_void_p()
+        self.row_stride = (cols * 3 + 3) & ~3
+        self.total_bytes = self.row_stride * rows
+        self._init_gdi()
+
+    def _attach_desktop(self):
+        try:
+            hd = self.user32.OpenInputDesktop(0, False, 0x0041)
+            if not hd:
+                hd = self.user32.OpenDesktopW("default", 0, False, 0x0041)
+            if hd:
+                self.user32.SetThreadDesktop(hd)
+                if self.hdesk and self.hdesk != hd:
+                    self.user32.CloseDesktop(self.hdesk)
+                self.hdesk = hd
+        except Exception:
+            pass
+
+    def _init_gdi(self):
+        self._attach_desktop()
+        self.sw = max(1, self.user32.GetSystemMetrics(0))
+        self.sh = max(1, self.user32.GetSystemMetrics(1))
+        self.hdc_screen = self.user32.GetDC(0)
+        self.hdc_mem = self.gdi32.CreateCompatibleDC(self.hdc_screen)
+
+        class BITMAPINFOHEADER(ctypes.Structure):
+            _fields_ = [
+                ("biSize", wintypes.DWORD),
+                ("biWidth", wintypes.LONG),
+                ("biHeight", wintypes.LONG),
+                ("biPlanes", wintypes.WORD),
+                ("biBitCount", wintypes.WORD),
+                ("biCompression", wintypes.DWORD),
+                ("biSizeImage", wintypes.DWORD),
+                ("biXPelsPerMeter", wintypes.LONG),
+                ("biYPelsPerMeter", wintypes.LONG),
+                ("biClrUsed", wintypes.DWORD),
+                ("biClrImportant", wintypes.DWORD),
+            ]
+
+        class BITMAPINFO(ctypes.Structure):
+            _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wintypes.DWORD * 3)]
+
+        bmi = BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = self.cols
+        bmi.bmiHeader.biHeight = -self.rows
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 24
+        bmi.bmiHeader.biCompression = 0
+
+        self.p_bits = ctypes.c_void_p()
+        self.hbm = self.gdi32.CreateDIBSection(
+            self.hdc_screen, ctypes.byref(bmi), 0, ctypes.byref(self.p_bits), 0, 0
+        )
+        self.old_bm = self.gdi32.SelectObject(self.hdc_mem, self.hbm)
+        self.gdi32.SetStretchBltMode(self.hdc_mem, 3)  # COLORONCOLOR point-sample
+
+    def _reopen_dc(self):
+        try:
+            if self.hdc_screen:
+                self.user32.ReleaseDC(0, self.hdc_screen)
+        except Exception:
+            pass
+        self._attach_desktop()
+        self.sw = max(1, self.user32.GetSystemMetrics(0))
+        self.sh = max(1, self.user32.GetSystemMetrics(1))
+        self.hdc_screen = self.user32.GetDC(0)
+
+    def capture_grid(self):
+        cur_sw = self.user32.GetSystemMetrics(0)
+        cur_sh = self.user32.GetSystemMetrics(1)
+        if cur_sw > 0 and cur_sh > 0 and (cur_sw != self.sw or cur_sh != self.sh):
+            self.sw, self.sh = cur_sw, cur_sh
+
+        y0 = int(self.sh * 0.06)
+        cap_h = max(1, int(self.sh * 0.86))
+        ok = self.gdi32.StretchBlt(
+            self.hdc_mem, 0, 0, self.cols, self.rows,
+            self.hdc_screen, 0, y0, self.sw, cap_h, 0x00CC0020
+        )
+        if not ok:
+            self._reopen_dc()
+            self.gdi32.StretchBlt(
+                self.hdc_mem, 0, 0, self.cols, self.rows,
+                self.hdc_screen, 0, y0, self.sw, cap_h, 0x00CC0020
+            )
+        if not self.p_bits.value:
+            return [[(0, 0, 0) for _ in range(self.cols)] for _ in range(self.rows)]
+        raw = ctypes.string_at(self.p_bits.value, self.total_bytes)
+        grid = []
+        for r in range(self.rows):
+            base = r * self.row_stride
+            grid.append([
+                (raw[base + c * 3 + 2], raw[base + c * 3 + 1], raw[base + c * 3])
+                for c in range(self.cols)
+            ])
+        return grid
+
+    def close(self):
+        try:
+            if self.hdc_mem and self.old_bm:
+                self.gdi32.SelectObject(self.hdc_mem, self.old_bm)
+            if self.hbm:
+                self.gdi32.DeleteObject(self.hbm)
+            if self.hdc_mem:
+                self.gdi32.DeleteDC(self.hdc_mem)
+            if self.hdc_screen:
+                self.user32.ReleaseDC(0, self.hdc_screen)
+            if self.hdesk:
+                self.user32.CloseDesktop(self.hdesk)
+        except Exception:
+            pass
+
+
+_last_enum_time = 0.0
+_last_enum_snapshot = {"hive98": False, "swarm": None, "loq": None, "white_levels": 0}
+
+
+def detect_attached_devices(force=False):
+    """Rate-limited HID probe for 98% EVision, 75% Tri-Mode, and Laptop RGB / White Backlight."""
+    global _last_enum_time, _last_enum_snapshot
+    now = time.time()
+    if not force and (now - _last_enum_time) < 4.0:
+        return _last_enum_snapshot
+    _last_enum_time = now
+    hive98 = False
+    swarm = None
+    loq = None
+    white_levels = 0
+    try:
+        for d in hid.enumerate(EVISION_VID, EVISION_98_PID):
+            if d.get("usage_page") == EVISION_USAGE_PAGE:
+                hive98 = True
+                break
+    except Exception:
+        pass
+    try:
+        swarm = find_swarm_device()
+    except Exception:
+        pass
+    try:
+        loq = find_loq_rgb_device()
+    except Exception:
+        pass
+    if loq is None:
+        try:
+            white_levels = _probe_energy_white_backlight()
+        except Exception:
+            white_levels = 0
+    _last_enum_snapshot = {"hive98": hive98, "swarm": swarm, "loq": loq, "white_levels": white_levels}
+    return _last_enum_snapshot
+
+
+def pick_active_device(preferred="auto", force=False):
+    """
+    Choose active primary physical hardware based on user preference and attached transports.
+    Returns (device_model, transport, vid, pid) or None.
+    """
+    snap = detect_attached_devices(force=force)
+    hive98 = snap["hive98"]
+    swarm = snap["swarm"]
+    loq = snap["loq"]
+    white_levels = int(snap.get("white_levels", 0) or 0)
+    has_laptop = (loq is not None) or (white_levels > 0)
+
+    if preferred == "lenovo_loq" and has_laptop:
+        if loq is not None:
+            return ("lenovo_loq", "internal", loq[0], loq[1])
+        return ("lenovo_loq", "internal-white", 0x17EF, 0x0001)
+    if preferred == "evision_98" and hive98:
+        return ("evision_98", "wired", EVISION_VID, EVISION_98_PID)
+    if preferred == "trimode_75" and swarm is not None:
+        return ("trimode_75", swarm[0], swarm[1], swarm[2])
+
+    # Auto & "all" priority: external wired -> external wireless -> built-in laptop backlight
+    if swarm is not None and swarm[0] == "wired":
+        return ("trimode_75", swarm[0], swarm[1], swarm[2])
+    if hive98:
+        return ("evision_98", "wired", EVISION_VID, EVISION_98_PID)
+    if swarm is not None:
+        return ("trimode_75", swarm[0], swarm[1], swarm[2])
+    if loq is not None:
+        return ("lenovo_loq", "internal", loq[0], loq[1])
+    if white_levels > 0:
+        return ("lenovo_loq", "internal-white", 0x17EF, 0x0001)
+    return None
+
+
+def check_device_present():
+    return pick_active_device("auto") is not None
+
+
+def is_vendor_rgb_driver_running(device_model=None):
+    if device_model in ("trimode_75", "lenovo_loq"):
+        return False
+    try:
+        out = subprocess.check_output(
+            ["tasklist", "/FO", "CSV", "/NH"],
+            stderr=subprocess.DEVNULL,
+            creationflags=0x08000000,
+        ).decode("utf-8", errors="ignore")
+        return "hive98.exe" in out.lower()
+    except Exception:
+        return False
+
+
+class AuraSyncBridgeController:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.usb_lock = threading.Lock()
+        self.mode = "off"
+        self.paused = False
+        self.brightness = 100
+        self.params = {}
+        self.custom_keys = {}
+        self.last_preview = {}
+        self.generation = 0
+
+        self.preferred_device = "auto"
+        self.device_model = None
+        self.transport = None
+        self.battery = None
+        self.loq_calibration = load_calibration()
+        self.external_calibration = load_calibration(
+            EXTERNAL_CALIBRATION_PATH, EXTERNAL_CALIBRATION_PRESETS, DEFAULT_EXTERNAL_CALIBRATION
+        )
+        self.laptop_cap_override = load_laptop_capability_override()
+        self._laptop_cap_cache_time = 0.0
+        self._laptop_cap_cache = None
+
+        self.kb = None
+        self.loq_kb = None  # Secondary mirror for "all" dual-sync mode
+        self.last_error = None
+        self.hardware_confirmed = False
+        self.last_write_time = None
+        self.write_success_count = 0
+        self.write_error_count = 0
+        self._last_swarm_probe = 0.0
+        self._last_loq_probe = 0.0
+        self.last_sent_buf = None
+        self.last_sent_time = 0.0
+        self.worker_stop = None       # Per-worker threading.Event (never reused!)
+        self.custom_wake = threading.Event()
+        self.worker_thread = None
+
+    def _is_swarm(self, kb=None):
+        target = kb if kb is not None else self.kb
+        return isinstance(target, TriMode75Keyboard)
+
+    def _is_loq(self, kb=None):
+        target = kb if kb is not None else self.kb
+        return isinstance(target, (LenovoLOQKeyboard, WhiteBacklitLaptopKeyboard))
+
+    def _get_laptop_capability(self, force=False):
+        now = time.time()
+        if not force and self._laptop_cap_cache is not None and (now - self._laptop_cap_cache_time) < 4.0:
+            return self._laptop_cap_cache
+        info = detect_laptop_backlight_capability(self.laptop_cap_override)
+        self._laptop_cap_cache = info
+        self._laptop_cap_cache_time = now
+        return info
+
+    def _build_loq_kb(self, cap_info):
+        want_white = cap_info.get("effectiveCapability") == "white-backlit"
+        if want_white:
+            rgb_inner = LenovoLOQKeyboard(calibration=self.loq_calibration) if cap_info.get("hasRgb") else None
+            return WhiteBacklitLaptopKeyboard(
+                white_levels=max(1, int(cap_info.get("whiteLevels") or 2)),
+                rgb_fallback=rgb_inner,
+            )
+        return LenovoLOQKeyboard(calibration=self.loq_calibration)
+
+    def _ensure_kb(self):
+        with self.usb_lock:
+            picked = pick_active_device(self.preferred_device, force=True)
+            if picked is None:
+                raise RuntimeError("No supported keyboard detected (98% EVision, 75% Tri-Mode, or Laptop Backlight).")
+            model, transport, vid, pid = picked
+            cap_info = self._get_laptop_capability(force=True)
+            want_white = cap_info.get("effectiveCapability") == "white-backlit"
+            has_laptop_hw = bool(cap_info.get("hasRgb") or int(cap_info.get("whiteLevels") or 0) > 0)
+
+            if self.kb is not None:
+                same_model = (
+                    (model == "trimode_75" and isinstance(self.kb, TriMode75Keyboard) and self.kb.transport == transport)
+                    or (model == "evision_98" and isinstance(self.kb, Evision98Keyboard))
+                    or (
+                        model == "lenovo_loq"
+                        and isinstance(self.kb, (LenovoLOQKeyboard, WhiteBacklitLaptopKeyboard))
+                        and isinstance(self.kb, WhiteBacklitLaptopKeyboard) == want_white
+                    )
+                )
+                if same_model:
+                    if self.loq_kb is not None and isinstance(self.loq_kb, WhiteBacklitLaptopKeyboard) != want_white:
+                        try:
+                            self.loq_kb.end_direct()
+                            self.loq_kb.close()
+                        except Exception:
+                            pass
+                        self.loq_kb = None
+                    # Handle secondary laptop mirror toggle cleanly in "all" mode
+                    if self.preferred_device == "all" and model != "lenovo_loq" and self.loq_kb is None and has_laptop_hw:
+                        try:
+                            lkb = self._build_loq_kb(cap_info)
+                            lkb.connect()
+                            self.loq_kb = lkb
+                        except Exception:
+                            self.loq_kb = None
+                    elif (self.preferred_device != "all" or model == "lenovo_loq") and self.loq_kb is not None:
+                        try:
+                            self.loq_kb.end_direct()
+                            self.loq_kb.close()
+                        except Exception:
+                            pass
+                        self.loq_kb = None
+                    return self.kb
+                try:
+                    self.kb.end_direct()
+                    self.kb.close()
+                except Exception:
+                    pass
+                self.kb = None
+
+            if model == "lenovo_loq":
+                kb = self._build_loq_kb(cap_info)
+                kb.connect()
+                self.device_model = "lenovo_loq"
+                self.transport = "internal-white" if want_white else "internal"
+                self.battery = None
+            elif model == "trimode_75":
+                kb = TriMode75Keyboard()
+                kb.connect()
+                self.device_model = "trimode_75"
+                self.transport = kb.transport
+                self.battery = kb.battery
+            else:
+                if is_vendor_rgb_driver_running("evision_98"):
+                    raise RuntimeError("Vendor keyboard utility is running. Close it first to avoid USB HID conflict.")
+                kb = Evision98Keyboard()
+                kb.connect()
+                self.device_model = "evision_98"
+                self.transport = "wired"
+                self.battery = None
+
+            if self.preferred_device == "all" and model != "lenovo_loq":
+                if self.loq_kb is None and has_laptop_hw:
+                    try:
+                        lkb = self._build_loq_kb(cap_info)
+                        lkb.connect()
+                        self.loq_kb = lkb
+                    except Exception:
+                        self.loq_kb = None
+            elif self.loq_kb is not None:
+                try:
+                    self.loq_kb.end_direct()
+                    self.loq_kb.close()
+                except Exception:
+                    pass
+                self.loq_kb = None
+
+            self.kb = kb
+            self.last_sent_buf = None
+            self.last_sent_time = 0.0
+            return self.kb
+
+    def _close_kb(self):
+        self.last_sent_buf = None
+        self.last_sent_time = 0.0
+        with self.usb_lock:
+            if self.kb is not None:
+                try:
+                    self.kb.end_direct()
+                    self.kb.close()
+                except Exception:
+                    pass
+                self.kb = None
+            if self.loq_kb is not None:
+                try:
+                    self.loq_kb.end_direct()
+                    self.loq_kb.close()
+                except Exception:
+                    pass
+                self.loq_kb = None
+            self.device_model = None
+            self.transport = None
+            self.battery = None
+            self.hardware_confirmed = False
+
+    def _fast_hid_chunk(self, kb, cmd, offset, data_chunk):
+        if not kb.dev:
+            return False
+        pkt = bytearray(64)
+        pkt[0] = 4
+        pkt[3] = cmd
+        pkt[4] = len(data_chunk)
+        pkt[5] = offset & 0xFF
+        pkt[6] = (offset >> 8) & 0xFF
+        pkt[8:8 + len(data_chunk)] = data_chunk
+        chksum = sum(pkt[3:]) & 0xFFFF
+        pkt[1] = chksum & 0xFF
+        pkt[2] = (chksum >> 8) & 0xFF
+        kb.dev.write(pkt)
+        # Short 40ms read timeout so a missed reply never stalls the thread or locks keys
+        resp = kb.dev.read(64, timeout_ms=40)
+        return bool(resp and len(resp) >= 8 and resp[7] == 0)
+
+    def _send_scaled(self, kb, buf, brightness_pct, gen, stop_event):
+        if stop_event.is_set() or gen != self.generation:
+            return
+
+        scale = max(0.0, min(1.0, brightness_pct / 100.0))
+        kcal = self.external_calibration
+        is_raw = (
+            abs(kcal["gamma"] - 1.0) <= 1e-3
+            and abs(kcal["saturation"] - 1.0) <= 1e-3
+            and abs(kcal["rGain"] - 1.0) <= 1e-3
+            and abs(kcal["gGain"] - 1.0) <= 1e-3
+            and abs(kcal["bGain"] - 1.0) <= 1e-3
+        )
+        if is_raw:
+            out_buf = bytearray(int(b * scale) for b in buf) if scale < 0.999 else bytearray(buf)
+        else:
+            out_buf = bytearray(len(buf))
+            cal_cache = {}
+            for i in range(0, len(buf) - 2, 3):
+                rgb = (buf[i], buf[i + 1], buf[i + 2])
+                c = cal_cache.get(rgb)
+                if c is None:
+                    cr, cg, cb = calibrate_zone_rgb(rgb[0], rgb[1], rgb[2], kcal)
+                    if scale < 0.999:
+                        cr, cg, cb = int(cr * scale), int(cg * scale), int(cb * scale)
+                    c = (cr, cg, cb)
+                    cal_cache[rgb] = c
+                out_buf[i], out_buf[i + 1], out_buf[i + 2] = c
+
+        # Snapshot 106-channel preview for frontend live sync
+        preview = {}
+        for kid, led_idx in KEY_ID_TO_LED.items():
+            idx = led_idx * 3
+            if idx + 2 < len(out_buf):
+                preview[str(kid)] = f"#{out_buf[idx]:02X}{out_buf[idx+1]:02X}{out_buf[idx+2]:02X}"
+        self.last_preview = preview
+
+        # Deduplicate identical frames, but refresh every 220ms so MCU watchdog never blinks back to rainbow!
+        now = time.time()
+        raw_bytes = bytes(out_buf)
+        if raw_bytes == self.last_sent_buf and (now - self.last_sent_time) < 0.22:
+            return
+
+        with self.usb_lock:
+            if stop_event.is_set() or gen != self.generation or self.kb is not kb:
+                return
+            idx = 0
+            total = len(raw_bytes)
+            ack_ok = True
+            while idx < total:
+                if stop_event.is_set() or gen != self.generation:
+                    return
+                chunk = raw_bytes[idx:idx + 56]
+                if not self._fast_hid_chunk(kb, 0x12, idx, chunk):
+                    ack_ok = False
+                idx += len(chunk)
+                time.sleep(0.002)
+
+            self.last_sent_buf = raw_bytes
+            self.last_sent_time = time.time()
+            self.hardware_confirmed = ack_ok
+            self.last_write_time = self.last_sent_time
+            if ack_ok:
+                self.write_success_count += 1
+            else:
+                self.write_error_count += 1
+                self.last_error = "98% EVision HID write ACK missed or timed out"
+
+    def _send_swarm_scaled(self, kb, key_colors, brightness_pct, gen, stop_event):
+        if stop_event.is_set() or gen != self.generation:
+            return
+        scale = max(0.0, min(1.0, brightness_pct / 100.0))
+        kcal = self.external_calibration
+        cal_cache = {}
+        scaled_keys = {}
+        preview = {}
+        matrix_colors = {}
+        for kid, (r, g, b) in key_colors.items():
+            rgb = (int(r), int(g), int(b))
+            c = cal_cache.get(rgb)
+            if c is None:
+                cr, cg, cb = calibrate_zone_rgb(rgb[0], rgb[1], rgb[2], kcal)
+                sr = int(cr * scale) if scale < 0.999 else cr
+                sg = int(cg * scale) if scale < 0.999 else cg
+                sb = int(cb * scale) if scale < 0.999 else cb
+                c = (max(0, min(255, sr)), max(0, min(255, sg)), max(0, min(255, sb)))
+                cal_cache[rgb] = c
+            sr, sg, sb = c
+            scaled_keys[kid] = c
+            preview[str(kid)] = f"#{sr:02X}{sg:02X}{sb:02X}"
+            mat_idx = KEY_ID_TO_SWARM_MATRIX.get(kid)
+            if mat_idx is not None:
+                matrix_colors[mat_idx] = c
+        if 59 in matrix_colors:
+            matrix_colors.setdefault(65, matrix_colors[59])
+        if 84 in matrix_colors:
+            matrix_colors.setdefault(90, matrix_colors[84])
+        self.last_preview = preview
+
+        sig = bytes(
+            b
+            for m in sorted(matrix_colors)
+            for b in (m, *matrix_colors[m])
+        )
+        now = time.time()
+        # Wired keeps live stream ~1.5-2s; 2.4G refreshes tightly (0.32s); BT uses 0.65s so BLE queue never saturates
+        kb_transport = getattr(kb, "transport", "wired")
+        keepalive_s = 0.75 if kb_transport == "wired" else (0.65 if kb_transport == "bluetooth" else 0.32)
+        if sig == self.last_sent_buf and (now - self.last_sent_time) < keepalive_s:
+            return
+
+        with self.usb_lock:
+            if stop_event.is_set() or gen != self.generation or self.kb is not kb:
+                return
+            try:
+                kb.send_matrix_rgb(matrix_colors)
+                self.last_sent_buf = sig
+                self.last_sent_time = time.time()
+                self.hardware_confirmed = True
+                self.last_write_time = self.last_sent_time
+                self.write_success_count += 1
+            except OSError as e:
+                self.hardware_confirmed = False
+                self.write_error_count += 1
+                # Wireless sleep / cable unplug / transport switch: drop Swarm handle cleanly & keep LOQ running in "all"
+                try:
+                    kb.close()
+                except Exception:
+                    pass
+                self.kb = None
+                if self.loq_kb is None:
+                    raise
+                self.last_error = str(e)
+                # Promote LOQ to primary cleanly so LOQ keeps syncing while Swarm is probed periodically
+                self.kb = self.loq_kb
+                self.loq_kb = None
+                self.device_model = "lenovo_loq"
+                self.transport = "internal-white" if isinstance(self.kb, WhiteBacklitLaptopKeyboard) else "internal"
+                self.battery = None
+
+    def _zones_from_spatial(self, color_at_rc, ncols):
+        """Chroma-weighted 4-zone reduction so vivid hues aren't washed out by white/grey pixels."""
+        zones = []
+        for z in range(4):
+            c0 = int(round(z * ncols / 4.0))
+            c1 = max(c0 + 1, int(round((z + 1) * ncols / 4.0)))
+            wr = wg = wb = tw = 0.0
+            for c in range(c0, c1):
+                for r in range(6):
+                    cr, cg, cb = color_at_rc(r, c)
+                    cmax = max(cr, cg, cb) / 255.0
+                    cmin = min(cr, cg, cb) / 255.0
+                    w = ((cmax - cmin) ** 1.4) * (cmax ** 0.4 + 0.1) + 0.02
+                    wr += cr * w
+                    wg += cg * w
+                    wb += cb * w
+                    tw += w
+            if tw > 0.0:
+                zones.append((int(round(wr / tw)), int(round(wg / tw)), int(round(wb / tw))))
+            else:
+                zones.append((0, 0, 0))
+        return zones
+
+    def get_loq_calibration(self):
+        with self.lock:
+            return {"calibration": dict(self.loq_calibration), "presets": CALIBRATION_PRESETS}
+
+    def set_loq_calibration(self, raw_cfg):
+        with self.lock:
+            merged = dict(raw_cfg) if isinstance(raw_cfg, dict) else {}
+            if isinstance(raw_cfg, dict) and "preset" not in raw_cfg:
+                merged = {**self.loq_calibration, **raw_cfg}
+            clean = save_calibration(merged)
+            self.loq_calibration = clean
+            with self.usb_lock:
+                for target in (self.kb, self.loq_kb):
+                    if isinstance(target, LenovoLOQKeyboard):
+                        target.set_calibration(clean, persist=False)
+                    elif isinstance(target, WhiteBacklitLaptopKeyboard) and target.rgb_fallback is not None:
+                        target.rgb_fallback.set_calibration(clean, persist=False)
+            self.custom_wake.set()
+            return {"calibration": dict(self.loq_calibration), "presets": CALIBRATION_PRESETS}
+
+    def set_laptop_capability(self, override):
+        clean = save_laptop_capability_override(override)
+        with self.lock:
+            self.laptop_cap_override = clean
+            self._laptop_cap_cache = None
+            cap_info = self._get_laptop_capability(force=True)
+            if self.mode != "off" and not self.paused and self.worker_thread is not None and self.worker_thread.is_alive():
+                self.generation += 1
+                self._stop_worker_locked()
+                self._close_kb()
+                stop_ev = threading.Event()
+                self.worker_stop = stop_ev
+                self.worker_thread = threading.Thread(
+                    target=self._run_loop,
+                    args=(self.generation, self.mode, stop_ev),
+                    daemon=True,
+                )
+                self.worker_thread.start()
+            return cap_info
+
+    def get_external_calibration(self):
+        with self.lock:
+            return {"calibration": dict(self.external_calibration), "presets": EXTERNAL_CALIBRATION_PRESETS}
+
+    def set_external_calibration(self, raw_cfg):
+        with self.lock:
+            merged = dict(raw_cfg) if isinstance(raw_cfg, dict) else {}
+            if isinstance(raw_cfg, dict) and "preset" not in raw_cfg:
+                merged = {**self.external_calibration, **raw_cfg}
+            clean = save_calibration(
+                merged, EXTERNAL_CALIBRATION_PATH, EXTERNAL_CALIBRATION_PRESETS, DEFAULT_EXTERNAL_CALIBRATION
+            )
+            self.external_calibration = clean
+            self.last_sent_buf = None
+            self.custom_wake.set()
+            return {"calibration": dict(self.external_calibration), "presets": EXTERNAL_CALIBRATION_PRESETS}
+
+    def _scale_zones(self, zones_rgb, brightness_pct):
+        scale = max(0.0, min(1.0, brightness_pct / 100.0))
+        return [
+            (
+                max(0, min(255, int(r * scale) if scale < 0.999 else int(r))),
+                max(0, min(255, int(g * scale) if scale < 0.999 else int(g))),
+                max(0, min(255, int(b * scale) if scale < 0.999 else int(b))),
+            )
+            for r, g, b in zones_rgb
+        ]
+
+    def _send_loq_scaled(self, kb, zones_rgb, brightness_pct, gen, stop_event, update_preview=True):
+        if stop_event.is_set() or gen != self.generation or kb is None:
+            return
+        scaled = self._scale_zones(zones_rgb, brightness_pct)
+        if update_preview:
+            zone_hex = [f"#{r:02X}{g:02X}{b:02X}" for r, g, b in scaled]
+            self.last_preview = {
+                str(kid): zone_hex[min(3, c // 4)]
+                for kid, (r, c) in SWARM_KEY_GRID.items()
+            }
+        with self.usb_lock:
+            if stop_event.is_set() or gen != self.generation:
+                return
+            try:
+                kb.send_zones(scaled)
+                if kb is self.kb:
+                    self.hardware_confirmed = True
+                    self.last_write_time = time.time()
+                    self.write_success_count += 1
+            except OSError as e:
+                if kb is self.loq_kb:
+                    try:
+                        kb.close()
+                    except Exception:
+                        pass
+                    self.loq_kb = None
+                    self.last_error = f"LOQ mirror paused: {e}"
+                    self.write_error_count += 1
+                else:
+                    self.hardware_confirmed = False
+                    self.write_error_count += 1
+                    raise
+
+    def _maybe_attach_loq_mirror(self):
+        if self.preferred_device != "all" or self.loq_kb is not None or self._is_loq():
+            return
+        now = time.monotonic()
+        if (now - self._last_loq_probe) < 3.0:
+            return
+        self._last_loq_probe = now
+        cap_info = self._get_laptop_capability(force=True)
+        if not (cap_info.get("hasRgb") or int(cap_info.get("whiteLevels") or 0) > 0):
+            return
+        with self.usb_lock:
+            if self.preferred_device == "all" and self.loq_kb is None and not self._is_loq():
+                try:
+                    lkb = self._build_loq_kb(cap_info)
+                    lkb.connect()
+                    self.loq_kb = lkb
+                    self.last_error = None
+                except Exception:
+                    self.loq_kb = None
+
+    def _emit_solid(self, kb, rgb, bright, gen, stop_event):
+        r, g, b = int(rgb[0]), int(rgb[1]), int(rgb[2])
+        if self._is_loq(kb):
+            self._send_loq_scaled(kb, [(r, g, b)] * 4, bright, gen, stop_event, update_preview=True)
+            return
+        self._maybe_attach_loq_mirror()
+        if self.loq_kb is not None:
+            self._send_loq_scaled(self.loq_kb, [(r, g, b)] * 4, bright, gen, stop_event, update_preview=False)
+        if self._is_swarm(kb):
+            key_colors = {kid: (r, g, b) for kid in SWARM_KEY_GRID}
+            self._send_swarm_scaled(kb, key_colors, bright, gen, stop_event)
+        else:
+            buf = bytearray(3 * EVISION_BUF_LEDS)
+            for led_idx in range(EVISION_BUF_LEDS):
+                idx = led_idx * 3
+                buf[idx], buf[idx + 1], buf[idx + 2] = r, g, b
+            self._send_scaled(kb, buf, bright, gen, stop_event)
+
+    def _emit_spatial(self, kb, color_at_rc, unmapped_fn, bright, gen, stop_event):
+        if self._is_loq(kb):
+            zones = self._zones_from_spatial(color_at_rc, 16)
+            self._send_loq_scaled(kb, zones, bright, gen, stop_event, update_preview=True)
+            # In "all" mode, if Swarm woke up / reconnected while LOQ was carrying solo, re-attach Swarm
+            if self.preferred_device == "all" and (time.monotonic() - self._last_swarm_probe) >= 3.0:
+                self._last_swarm_probe = time.monotonic()
+                if find_swarm_device() is not None:
+                    raise OSError("Re-attaching Swarm 75% to dual sync")
+            return
+        is_swarm = self._is_swarm(kb)
+        ncols = 16 if is_swarm else 21
+        self._maybe_attach_loq_mirror()
+        if self.loq_kb is not None:
+            zones = self._zones_from_spatial(color_at_rc, ncols)
+            self._send_loq_scaled(self.loq_kb, zones, bright, gen, stop_event, update_preview=False)
+        if is_swarm:
+            key_colors = {
+                kid: color_at_rc(r, c)
+                for kid, (r, c) in SWARM_KEY_GRID.items()
+            }
+            self._send_swarm_scaled(kb, key_colors, bright, gen, stop_event)
+        else:
+            buf = bytearray(3 * EVISION_BUF_LEDS)
+            for r in range(6):
+                for c in range(21):
+                    kid = EVISION_V2_MATRIX[r][c]
+                    if kid != NA and kid in KEY_ID_TO_LED:
+                        idx = KEY_ID_TO_LED[kid] * 3
+                        if idx + 2 < len(buf):
+                            rc, gc, bc = color_at_rc(r, c)
+                            buf[idx], buf[idx + 1], buf[idx + 2] = rc, gc, bc
+            if 32 in KEY_ID_TO_LED:
+                idx = KEY_ID_TO_LED[32] * 3
+                rc, gc, bc = color_at_rc(0, 17)
+                buf[idx], buf[idx + 1], buf[idx + 2] = rc, gc, bc
+            if unmapped_fn is not None:
+                self._fill_unmapped(buf, unmapped_fn)
+            self._send_scaled(kb, buf, bright, gen, stop_event)
+
+    def _stop_worker_locked(self):
+        # Stop active worker with its own dedicated Event (never clear it!)
+        if self.worker_stop is not None:
+            self.worker_stop.set()
+        self.custom_wake.set()
+        t = self.worker_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=0.8)
+        self.worker_thread = None
+        self.worker_stop = None
+        self.custom_wake.clear()
+
+    def set_mode(self, mode, params=None, brightness=None, paused=None, preferred_device=None):
+        if mode not in ALLOWED_MODES:
+            raise ValueError("Unsupported mode")
+        pref = None
+        if preferred_device is not None:
+            cand = str(preferred_device).strip().lower()
+            if cand in ALLOWED_DEVICE_PREFS:
+                pref = cand
+
+        with self.lock:
+            dev_changed = pref is not None and pref != self.preferred_device
+            if pref is not None:
+                self.preferred_device = pref
+            if params is not None:
+                self.params = _sanitize_params(mode, params)
+            if brightness is not None:
+                self.brightness = _clamp_int(brightness, 0, 100, self.brightness)
+            new_paused = self.paused if paused is None else bool(paused)
+
+            # Live-update params/brightness without killing & restarting worker thread
+            if (
+                not dev_changed
+                and not new_paused
+                and self.mode == mode
+                and mode != "off"
+                and self.worker_thread is not None
+                and self.worker_thread.is_alive()
+            ):
+                self.paused = False
+                self.custom_wake.set()
+                return
+
+            self.generation += 1
+            self._stop_worker_locked()
+            self.paused = new_paused
+            self.mode = mode
+
+            if self.paused or self.mode == "off":
+                self._close_kb()
+                return
+
+            if dev_changed:
+                self._close_kb()
+
+            stop_ev = threading.Event()
+            self.worker_stop = stop_ev
+            self.worker_thread = threading.Thread(
+                target=self._run_loop,
+                args=(self.generation, self.mode, stop_ev),
+                daemon=True,
+            )
+            self.worker_thread.start()
+
+    def set_custom_keys(self, keys_dict, brightness=None, preferred_device=None):
+        if not isinstance(keys_dict, dict) or len(keys_dict) > 128:
+            raise ValueError("Invalid custom keys payload")
+        pref = None
+        if preferred_device is not None:
+            cand = str(preferred_device).strip().lower()
+            if cand in ALLOWED_DEVICE_PREFS:
+                pref = cand
+        parsed = {}
+        for k, v in keys_dict.items():
+            try:
+                kid = int(k)
+            except (TypeError, ValueError):
+                continue
+            if kid in VALID_CUSTOM_KEY_IDS:
+                parsed[kid] = hex_to_rgb(v)
+
+        with self.lock:
+            dev_changed = pref is not None and pref != self.preferred_device
+            if pref is not None:
+                self.preferred_device = pref
+            self.custom_keys = parsed
+            if brightness is not None:
+                self.brightness = _clamp_int(brightness, 0, 100, self.brightness)
+            if (
+                not dev_changed
+                and self.mode == "custom"
+                and not self.paused
+                and self.worker_thread
+                and self.worker_thread.is_alive()
+            ):
+                self.custom_wake.set()
+                return
+
+            self.generation += 1
+            self._stop_worker_locked()
+            if dev_changed:
+                self._close_kb()
+            self.mode = "custom"
+            self.paused = False
+            stop_ev = threading.Event()
+            self.worker_stop = stop_ev
+            self.worker_thread = threading.Thread(
+                target=self._run_loop,
+                args=(self.generation, "custom", stop_ev),
+                daemon=True,
+            )
+            self.worker_thread.start()
+
+    def reset(self):
+        with self.lock:
+            self.generation += 1
+            self._stop_worker_locked()
+            self.mode = "off"
+            self.paused = False
+            self.custom_keys = {}
+            self.last_preview = {}
+            self._close_kb()
+
+    def get_status(self):
+        snap = detect_attached_devices()
+        cap_info = self._get_laptop_capability(force=False)
+        has_laptop_hw = bool(cap_info.get("hasRgb") or int(cap_info.get("whiteLevels") or 0) > 0)
+        available = []
+        if snap["swarm"] is not None:
+            available.append("trimode_75")
+        if snap["hive98"]:
+            available.append("evision_98")
+        if snap["loq"] is not None or has_laptop_hw:
+            available.append("lenovo_loq")
+
+        if self.kb is not None:
+            connected = True
+            model = self.device_model
+            transport = self.transport
+            battery = self.battery
+            if isinstance(self.kb, (TriMode75Keyboard, LenovoLOQKeyboard, WhiteBacklitLaptopKeyboard)):
+                vid, pid = hex(self.kb.vid), hex(self.kb.pid)
+            else:
+                vid, pid = hex(EVISION_VID), hex(EVISION_98_PID)
+        else:
+            picked = pick_active_device(self.preferred_device)
+            if picked is not None:
+                connected = True
+                model, transport, raw_vid, raw_pid = picked
+                vid, pid = hex(raw_vid), hex(raw_pid)
+            else:
+                connected = False
+                model = None
+                transport = None
+                vid = hex(EVISION_VID)
+                pid = hex(EVISION_98_PID)
+            battery = None
+
+        worker_alive = bool(self.worker_thread is not None and self.worker_thread.is_alive())
+        return {
+            "connected": connected,
+            "vid": vid,
+            "pid": pid,
+            "deviceModel": model,
+            "transport": transport,
+            "battery": battery,
+            "availableDevices": available,
+            "preferredDevice": self.preferred_device,
+            "activeMode": self.mode,
+            "paused": self.paused,
+            "workerAlive": worker_alive,
+            "lastError": self.last_error,
+            "hardwareConfirmed": self.hardware_confirmed,
+            "lastWriteTime": self.last_write_time,
+            "writeSuccessCount": self.write_success_count,
+            "writeErrorCount": self.write_error_count,
+            "brightness": self.brightness,
+            "customKeysCount": len(self.custom_keys),
+            "conflict": "Vendor RGB Driver" if is_vendor_rgb_driver_running(model) else None,
+            "laptopCapability": cap_info.get("effectiveCapability", "unknown"),
+            "autoLaptopCapability": cap_info.get("autoCapability", "unknown"),
+            "laptopCapabilityOverride": cap_info.get("override", "auto"),
+            "whiteBacklightLevels": int(cap_info.get("whiteLevels") or 0),
+            "laptopBacklightReason": cap_info.get("reason", ""),
+        }
+
+    def _run_loop(self, gen, mode, stop_event):
+        while not stop_event.is_set() and gen == self.generation:
+            sampler = None
+            audio_tracker = None
+            beat_tracker = None
+            try:
+                self.last_error = None
+                kb = self._ensure_kb()
+                ncols = 16 if (self._is_swarm(kb) or self._is_loq(kb)) else 21
+
+                if mode == "keybloom":
+                    sampler = SafeScreenSampler(cols=ncols, rows=6)
+                    self._loop_keybloom(kb, sampler, ncols, gen, stop_event)
+                elif mode == "ambilight":
+                    sampler = SafeScreenSampler(cols=ncols, rows=6)
+                    with self.lock:
+                        audio_pump = bool(self.params.get("audioPump", True))
+                    if audio_pump:
+                        audio_tracker = AudioBeatTracker(compute_bands=False)
+                        audio_tracker.start()
+                    self._loop_ambilight(kb, sampler, audio_tracker, ncols, gen, stop_event)
+                elif mode == "visualizer":
+                    beat_tracker = BeatOnsetTracker()
+                    beat_tracker.start()
+                    self._loop_visualizer(kb, beat_tracker, ncols, gen, stop_event)
+                elif mode == "banner":
+                    self._loop_banner(kb, ncols, gen, stop_event)
+                elif mode == "custom":
+                    self._loop_custom(kb, gen, stop_event)
+
+            except Exception as e:
+                self.last_error = str(e)
+                print(f"[Bridge Worker Recovering] mode={mode}: {e}")
+                if gen == self.generation:
+                    self._close_kb()
+            finally:
+                if sampler:
+                    sampler.close()
+                if audio_tracker:
+                    audio_tracker.stop()
+                if beat_tracker:
+                    beat_tracker.stop()
+
+            if not stop_event.is_set() and gen == self.generation:
+                stop_event.wait(0.8)
+
+    def _custom_zones_for_loq(self, keys_snapshot):
+        zone_acc = [[0, 0, 0, 0] for _ in range(4)]
+        for kid, (r, c) in SWARM_KEY_GRID.items():
+            if kid in keys_snapshot:
+                zi = min(3, c // 4)
+                kr, kg, kb_c = keys_snapshot[kid]
+                zone_acc[zi][0] += kr
+                zone_acc[zi][1] += kg
+                zone_acc[zi][2] += kb_c
+                zone_acc[zi][3] += 1
+        return [
+            (acc[0] // acc[3], acc[1] // acc[3], acc[2] // acc[3]) if acc[3] else (0, 0, 0)
+            for acc in zone_acc
+        ]
+
+    def _loop_custom(self, kb, gen, stop_event):
+        is_swarm = self._is_swarm(kb)
+        is_loq = self._is_loq(kb)
+        while not stop_event.is_set() and gen == self.generation:
+            with self.lock:
+                keys_snapshot = dict(self.custom_keys)
+                bright = self.brightness
+            if not is_loq:
+                self._maybe_attach_loq_mirror()
+            if not is_loq and self.loq_kb is not None:
+                zones = self._custom_zones_for_loq(keys_snapshot)
+                self._send_loq_scaled(self.loq_kb, zones, bright, gen, stop_event, update_preview=False)
+            if is_loq:
+                zones = self._custom_zones_for_loq(keys_snapshot)
+                self._send_loq_scaled(kb, zones, bright, gen, stop_event, update_preview=True)
+                wait_s = 0.25
+            elif is_swarm:
+                swarm_map = {
+                    kid: keys_snapshot.get(kid, (0, 0, 0))
+                    for kid in SWARM_KEY_GRID
+                }
+                self._send_swarm_scaled(kb, swarm_map, bright, gen, stop_event)
+                wait_s = 0.16
+            else:
+                buf = bytearray(3 * EVISION_BUF_LEDS)
+                for kid, (r, g, b) in keys_snapshot.items():
+                    led_idx = KEY_ID_TO_LED.get(kid)
+                    if led_idx is not None:
+                        buf_idx = led_idx * 3
+                        if buf_idx + 2 < len(buf):
+                            buf[buf_idx] = r
+                            buf[buf_idx + 1] = g
+                            buf[buf_idx + 2] = b
+                self._send_scaled(kb, buf, bright, gen, stop_event)
+                wait_s = 0.18
+            self.custom_wake.wait(wait_s)
+            self.custom_wake.clear()
+
+    def _fill_unmapped(self, buf, col_color_fn):
+        for led_idx in _UNMAPPED_LEDS:
+            idx = led_idx * 3
+            if idx + 2 < len(buf):
+                r, g, b = col_color_fn(led_idx)
+                buf[idx], buf[idx + 1], buf[idx + 2] = r, g, b
+
+    def _loop_keybloom(self, kb, sampler, ncols, gen, stop_event):
+        current_colors = None
+        last_mode = None
+        last_transition_time = 0
+        min_floor = 40
+
+        while not stop_event.is_set() and gen == self.generation:
+            t0 = time.time()
+            with self.lock:
+                params = dict(self.params)
+                bright = self.brightness
+
+            zone_mode = params.get("zoneMode", "21_columns")
+            bf = float(params.get("brightnessFactor", 5.0))
+            sf = float(params.get("saturationFactor", 6.5))
+            thresh = float(params.get("colorChangeThreshold", 0.04))
+            debounce_ms = int(params.get("debounceDurationMs", 250))
+            steps = max(1, int(params.get("transitionSteps", 8)))
+            delay_s = max(0.0, int(params.get("transitionDelayMs", 12)) / 1000.0)
+            thresh_sq = (thresh * 255.0) ** 2
+
+            grid = sampler.capture_grid()
+
+            if zone_mode in ("5_zones", "7_zones"):
+                nz = 5 if zone_mode == "5_zones" else 7
+                bounds = [int(round(z * ncols / nz)) for z in range(nz + 1)]
+                zc = []
+                for z in range(nz):
+                    s, e = bounds[z], max(bounds[z] + 1, bounds[z + 1])
+                    cnt = max(1, (e - s) * 6)
+                    tr = sum(grid[r][c][0] for r in range(6) for c in range(s, e)) // cnt
+                    tg = sum(grid[r][c][1] for r in range(6) for c in range(s, e)) // cnt
+                    tb = sum(grid[r][c][2] for r in range(6) for c in range(s, e)) // cnt
+                    br, bg, bb = increase_brightness(tr, tg, tb, bf)
+                    sr, sg, sb = adjust_saturation(br, bg, bb, sf)
+                    if max(sr, sg, sb) < min_floor:
+                        sr, sg, sb = max(sr, min_floor), max(sg, min_floor), max(sb, min_floor)
+                    zc.append((sr, sg, sb))
+                target = [zc[min(nz - 1, int(c * nz / ncols))] for c in range(ncols)]
+            elif zone_mode == "2d_grid":
+                target = []
+                for c in range(ncols):
+                    col = []
+                    for r in range(6):
+                        pr, pg, pb = grid[r][c]
+                        br, bg, bb = increase_brightness(pr, pg, pb, bf)
+                        sr, sg, sb = adjust_saturation(br, bg, bb, sf)
+                        if max(sr, sg, sb) < min_floor:
+                            sr, sg, sb = max(sr, min_floor), max(sg, min_floor), max(sb, min_floor)
+                        col.append((sr, sg, sb))
+                    target.append(col)
+            else:
+                target = []
+                for c in range(ncols):
+                    tr = sum(grid[r][c][0] for r in range(6)) // 6
+                    tg = sum(grid[r][c][1] for r in range(6)) // 6
+                    tb = sum(grid[r][c][2] for r in range(6)) // 6
+                    br, bg, bb = increase_brightness(tr, tg, tb, bf)
+                    sr, sg, sb = adjust_saturation(br, bg, bb, sf)
+                    if max(sr, sg, sb) < min_floor:
+                        sr, sg, sb = max(sr, min_floor), max(sg, min_floor), max(sb, min_floor)
+                    target.append((sr, sg, sb))
+
+            def send_cols(cols):
+                self._emit_spatial(
+                    kb,
+                    lambda r, c: cols[c][r] if zone_mode == "2d_grid" else cols[c],
+                    lambda led: cols[min(ncols - 1, led // 8)][min(5, led % 8)] if zone_mode == "2d_grid" else cols[min(ncols - 1, led // 8)],
+                    bright,
+                    gen,
+                    stop_event,
+                )
+
+            now_ms = int(time.time() * 1000)
+            if current_colors is None or zone_mode != last_mode:
+                current_colors = target
+                last_mode = zone_mode
+                send_cols(current_colors)
+                last_transition_time = now_ms
+            else:
+                changed = zone_mode == "2d_grid"
+                if not changed:
+                    for i in range(ncols):
+                        dr = target[i][0] - current_colors[i][0]
+                        dg = target[i][1] - current_colors[i][1]
+                        db = target[i][2] - current_colors[i][2]
+                        if (dr * dr + dg * dg + db * db) > thresh_sq:
+                            changed = True
+                            break
+
+                if changed and (now_ms - last_transition_time) >= debounce_ms:
+                    if zone_mode == "2d_grid" or steps == 1:
+                        current_colors = target
+                        send_cols(current_colors)
+                    else:
+                        for st in range(1, steps + 1):
+                            if stop_event.is_set() or gen != self.generation:
+                                return
+                            t = st / float(steps)
+                            step_cols = [interpolate_color_hsv(current_colors[i], target[i], t) for i in range(ncols)]
+                            send_cols(step_cols)
+                            if delay_s > 0:
+                                stop_event.wait(delay_s)
+                        current_colors = target
+                    last_transition_time = int(time.time() * 1000)
+                else:
+                    send_cols(current_colors)
+
+            rem = 0.065 - (time.time() - t0)
+            if rem > 0:
+                stop_event.wait(rem)
+
+    def _loop_ambilight(self, kb, sampler, audio_tracker, ncols, gen, stop_event):
+        current_grid = [[(0, 0, 0) for _ in range(ncols)] for _ in range(6)]
+        current_solid = (0, 0, 0)
+        while not stop_event.is_set() and gen == self.generation:
+            t0 = time.time()
+            with self.lock:
+                params = dict(self.params)
+                bright = self.brightness
+
+            sub_mode = params.get("subMode", "gamer-music")
+            vibrance = float(params.get("vibrance", 3.0))
+            gamma = float(params.get("gamma", 0.65))
+            min_bright = int(params.get("minBright", 80))
+            smooth = float(params.get("smoothFactor", 0.70))
+            fps = max(10, min(16, int(params.get("fps", 15))))
+            audio_pump = bool(params.get("audioPump", True))
+            interval = max(0.065, 1.0 / fps)
+
+            grid = sampler.capture_grid()
+
+            bright_mul = 1.0
+            if audio_pump and audio_tracker:
+                _, bright_mul, _, _ = audio_tracker.get_state()
+
+            if sub_mode == "ambient":
+                tot_w = 0.0
+                ar_acc = ag_acc = ab_acc = 0.0
+                for row in grid:
+                    for r, g, b in row:
+                        rf, gf, bf = r / 255.0, g / 255.0, b / 255.0
+                        cmax, cmin = max(rf, gf, bf), min(rf, gf, bf)
+                        w = ((cmax - cmin) ** 1.4) * (cmax ** 0.5) + 0.02
+                        ar_acc += rf * w
+                        ag_acc += gf * w
+                        ab_acc += bf * w
+                        tot_w += w
+                dr, dg, db = ar_acc / tot_w, ag_acc / tot_w, ab_acc / tot_w
+                pk = max(dr, dg, db)
+                if pk > 0.01:
+                    ar, ag, ab = int(min(255, dr / pk * 255)), int(min(255, dg / pk * 255)), int(min(255, db / pk * 255))
+                else:
+                    ar, ag, ab = min_bright, min_bright, min_bright
+                current_solid = (
+                    int(current_solid[0] + smooth * (ar - current_solid[0])),
+                    int(current_solid[1] + smooth * (ag - current_solid[1])),
+                    int(current_solid[2] + smooth * (ab - current_solid[2])),
+                )
+                self._emit_solid(kb, current_solid, bright, gen, stop_event)
+            else:
+                eff_min_bright = min(min_bright, 14) if (self._is_loq(kb) or self.loq_kb is not None) else min_bright
+                for r in range(6):
+                    for c in range(ncols):
+                        rv, gv, bv = grid[r][c]
+                        pr, pg, pb = apply_color_modulation(
+                            rv, gv, bv,
+                            brightness_mul=bright_mul,
+                            vibrance=vibrance,
+                            gamma=gamma,
+                            min_bright=eff_min_bright,
+                        )
+                        cr, cg, cb = current_grid[r][c]
+                        current_grid[r][c] = (
+                            int(cr + smooth * (pr - cr)),
+                            int(cg + smooth * (pg - cg)),
+                            int(cb + smooth * (pb - cb)),
+                        )
+                if self.loq_kb is not None and not (
+                    isinstance(self.loq_kb, WhiteBacklitLaptopKeyboard) and self.loq_kb.rgb_fallback is None
+                ):
+                    # Dual-sync mode: align external keyboard & RGB laptop identically across 4 chroma-weighted quadrants
+                    synced_zones = self._zones_from_spatial(lambda r, c: current_grid[r][c], ncols)
+                    color_fn = lambda r, c: synced_zones[min(3, int(c * 4 / ncols))]
+                    unmapped_fn = lambda led: synced_zones[min(3, int(min(ncols - 1, 16 + (led % 5)) * 4 / ncols))]
+                else:
+                    color_fn = lambda r, c: current_grid[r][c]
+                    unmapped_fn = lambda led: current_grid[min(5, led % 8)][min(ncols - 1, 16 + (led % 5))]
+                self._emit_spatial(
+                    kb,
+                    color_fn,
+                    unmapped_fn,
+                    bright,
+                    gen,
+                    stop_event,
+                )
+
+            rem = interval - (time.time() - t0)
+            if rem > 0:
+                stop_event.wait(rem)
+
+    def _loop_visualizer(self, kb, beat_tracker, ncols, gen, stop_event):
+        interval = 0.065  # ~15 FPS max so key scanning never misses a key release
+        smoothed_peaks = [0.0] * ncols
+
+        while not stop_event.is_set() and gen == self.generation:
+            t0 = time.time()
+            with self.lock:
+                params = dict(self.params)
+                bright = self.brightness
+
+            effect = params.get("effect", "beat-bars")
+            theme = params.get("theme", "dj")
+            sensitivity = float(params.get("sensitivity", 1.4))
+            decay = float(params.get("decay", 0.85))
+            peak_caps = bool(params.get("peakCaps", True))
+            c1 = hex_to_rgb(params.get("customColor1", "#FF0080"))
+            c2 = hex_to_rgb(params.get("customColor2", "#00E5FF"))
+
+            is_playing, beat_pulse, heights, _ = beat_tracker.get_state()
+
+            def theme_color(row, col, h, pk):
+                if theme == "custom":
+                    row_from_bottom = 5 - row
+                    if row_from_bottom <= h:
+                        t = col / max(1.0, float(ncols - 1))
+                        return (
+                            int(c1[0] + (c2[0] - c1[0]) * t),
+                            int(c1[1] + (c2[1] - c1[1]) * t),
+                            int(c1[2] + (c2[2] - c1[2]) * t),
+                        )
+                    elif peak_caps and row_from_bottom == int(pk):
+                        return (255, 255, 255)
+                    return (8, 10, 15)
+                elif theme == "ice":
+                    row_from_bottom = 5 - row
+                    if row_from_bottom <= h:
+                        ratio = row_from_bottom / 5.0
+                        return (int(165 * ratio), int(80 + 160 * ratio), 255)
+                    elif peak_caps and row_from_bottom == int(pk):
+                        return (255, 255, 255)
+                    return (5, 10, 22)
+                mapped_col = min(20, int(round(col * 20.0 / max(1, ncols - 1))))
+                return get_beat_bar_color(row, mapped_col, h, pk if peak_caps else -1, theme=theme)
+
+            if effect == "pulse-all":
+                scaled_pulse = min(1.0, beat_pulse * sensitivity * 0.75)
+                val = int(20 + scaled_pulse * 235) if is_playing else 20
+                if theme == "custom":
+                    r = int(c1[0] * (val / 255.0))
+                    g = int(c1[1] * (val / 255.0))
+                    b = int(c1[2] * (val / 255.0))
+                elif theme == "ice":
+                    r, g, b = int(val * 0.35), int(val * 0.8), val
+                else:
+                    r = val
+                    g = int(val * 0.25) if theme == "fire" else int(val * 0.6)
+                    b = int(val * 0.9) if theme == "neon" else 0
+                self._emit_solid(kb, (r, g, b), bright, gen, stop_event)
+            elif effect == "v-beat":
+                center = (ncols - 1) / 2.0
+                avg_h = (sum(heights) / 21.0) if heights else 0.0
+                sens_scale = sensitivity / 1.4
+                base_v = min(6.0, (avg_h * 0.75 + beat_pulse * 3.2) * sens_scale) if is_playing else 0.5
+                col_heights = []
+                for col in range(ncols):
+                    dist = abs(col - center) / max(1.0, center)
+                    h = min(6.0, max(0.0, base_v * (1.0 - dist * 0.45)))
+                    col_heights.append(h)
+                    smoothed_peaks[col] = max(h, smoothed_peaks[col] * decay)
+                self._emit_spatial(
+                    kb,
+                    lambda r, c: theme_color(r, c, col_heights[c], smoothed_peaks[c]),
+                    lambda led: theme_color(min(5, led % 6), 17 + (led % 4), col_heights[min(ncols - 1, 17 + (led % 4))], smoothed_peaks[min(ncols - 1, 17 + (led % 4))]),
+                    bright,
+                    gen,
+                    stop_event,
+                )
+            else:
+                sens_scale = sensitivity / 1.4
+                col_heights = []
+                for col in range(ncols):
+                    band_idx = min(20, int(round(col * 20.0 / max(1, ncols - 1))))
+                    raw_h = heights[band_idx] * 0.78 + beat_pulse * 1.1
+                    h = min(6.0, max(0.0, raw_h * sens_scale)) if is_playing else 0.0
+                    col_heights.append(h)
+                    smoothed_peaks[col] = max(h, smoothed_peaks[col] * decay)
+                self._emit_spatial(
+                    kb,
+                    lambda r, c: theme_color(r, c, col_heights[c], smoothed_peaks[c]),
+                    lambda led: theme_color(min(5, led % 6), 17 + (led % 4), col_heights[min(ncols - 1, 17 + (led % 4))], smoothed_peaks[min(ncols - 1, 17 + (led % 4))]),
+                    bright,
+                    gen,
+                    stop_event,
+                )
+
+            rem = interval - (time.time() - t0)
+            if rem > 0:
+                stop_event.wait(rem)
+
+    def _loop_banner(self, kb, ncols, gen, stop_event):
+        pos = 0.0
+        last_t = time.time()
+
+        while not stop_event.is_set() and gen == self.generation:
+            now = time.time()
+            dt = now - last_t
+            last_t = now
+
+            with self.lock:
+                params = dict(self.params)
+                bright = self.brightness
+
+            text = str(params.get("text", "AURASYNC")).upper()[:32] or "AURASYNC"
+            style = params.get("style", "scroll")
+            color_mode = params.get("colorMode", "rainbow")
+            c1 = hex_to_rgb(params.get("color1", "#FF0080"))
+            c2 = hex_to_rgb(params.get("color2", "#00E5FF"))
+            speed = float(params.get("speed", 10.0))
+            spacing = max(1, int(params.get("spacing", 1)))
+
+            def color_at(c):
+                if color_mode == "solid":
+                    return c1
+                if color_mode == "gradient":
+                    t = c / max(1.0, float(ncols - 1))
+                    return (
+                        int(c1[0] + (c2[0] - c1[0]) * t),
+                        int(c1[1] + (c2[1] - c1[1]) * t),
+                        int(c1[2] + (c2[2] - c1[2]) * t),
+                    )
+                hue = ((c / float(ncols)) + now * 0.35) % 1.0
+                return (
+                    int((math.sin(hue * 2 * math.pi) * 0.5 + 0.5) * 255),
+                    int((math.sin((hue + 0.33) * 2 * math.pi) * 0.5 + 0.5) * 255),
+                    int((math.sin((hue + 0.66) * 2 * math.pi) * 0.5 + 0.5) * 255),
+                )
+
+            if style == "giant":
+                char_idx = int(now / max(0.3, 2.5 - speed * 0.08)) % len(text)
+                ch = text[char_idx]
+                giant_lines = GIANT_LETTERS.get(ch)
+                bmp = FONT_6X5.get(ch, FONT_6X5[' '])
+
+                def giant_rc(r, c):
+                    if giant_lines is not None:
+                        src_c = c if ncols == 21 else min(20, int(round(c * 20.0 / max(1, ncols - 1))))
+                        active = giant_lines[r].ljust(21)[src_c] == '#'
+                    else:
+                        if ncols == 21:
+                            active = 3 <= c <= 17 and bmp[r][(c - 3) // 3] == '1'
+                        else:
+                            active = 1 <= c <= 15 and bmp[r][(c - 1) // 3] == '1'
+                    return color_at(c) if active else (6, 8, 12)
+
+                self._emit_spatial(kb, giant_rc, None, bright, gen, stop_event)
+            else:
+                padded = f"  {text}   "
+                cols_list = []
+                for ch in padded:
+                    bmp = FONT_6X5.get(ch, FONT_6X5[' '])
+                    for c_idx in range(5):
+                        cols_list.append([1 if bmp[r][c_idx] == '1' else 0 for r in range(6)])
+                    for _ in range(spacing):
+                        cols_list.append([0] * 6)
+                total_w = max(1, len(cols_list))
+                pos = (pos + dt * speed) % total_w
+                start_col = int(pos)
+
+                def scroll_rc(r, c):
+                    active = cols_list[(start_col + c) % total_w][r] == 1
+                    return color_at(c) if active else (6, 8, 12)
+
+                self._emit_spatial(kb, scroll_rc, None, bright, gen, stop_event)
+
+            stop_event.wait(0.065)
+
+
+CONTROLLER = AuraSyncBridgeController()
+atexit.register(CONTROLLER.reset)
+
+
+class BridgeHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def _is_trusted_request(self):
+        # 1. Host validation (mitigates DNS rebinding)
+        host = (self.headers.get("Host") or "").split(":")[0].lower()
+        if host and host not in ("127.0.0.1", "localhost"):
+            return False, None
+
+        # 2. Fetch-metadata check (mitigates cross-site request triggers even without Origin)
+        sec_site = (self.headers.get("Sec-Fetch-Site") or "").lower()
+        if sec_site == "cross-site":
+            return False, None
+
+        # 3. Strict Origin allowlist (replaces wildcard CORS '*')
+        origin = (self.headers.get("Origin") or "").rstrip("/")
+        if origin:
+            if origin not in _get_allowed_origins():
+                return False, None
+            return True, origin
+        return True, None
+
+    def _write_security_headers(self, allowed_origin):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Vary", "Origin")
+        if allowed_origin:
+            self.send_header("Access-Control-Allow-Origin", allowed_origin)
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
+    def _send_json(self, code, payload, allowed_origin=None):
+        body = json.dumps(payload).encode("utf-8")
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self._write_security_headers(allowed_origin)
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+
+    def do_OPTIONS(self):
+        ok, origin = self._is_trusted_request()
+        if not ok:
+            self._send_json(403, {"error": "Forbidden origin"})
+            return
+        self.send_response(204)
+        self._write_security_headers(origin)
+        self.end_headers()
+
+    def do_GET(self):
+        ok, origin = self._is_trusted_request()
+        if not ok:
+            self._send_json(403, {"error": "Forbidden origin"})
+            return
+
+        if self.path.startswith("/api/status"):
+            self._send_json(200, CONTROLLER.get_status(), origin)
+        elif self.path.startswith("/api/loq-calibration"):
+            self._send_json(200, {"ok": True, **CONTROLLER.get_loq_calibration()}, origin)
+        elif self.path.startswith("/api/external-calibration"):
+            self._send_json(200, {"ok": True, **CONTROLLER.get_external_calibration()}, origin)
+        elif self.path.startswith("/api/preview"):
+            self._send_json(200, {
+                "ok": True,
+                "mode": CONTROLLER.mode,
+                "keys": CONTROLLER.last_preview,
+            }, origin)
+        elif self.path.startswith("/api/layout"):
+            is_swarm = CONTROLLER.device_model in ("trimode_75", "lenovo_loq")
+            led_map = (
+                {str(k): int(v) for k, v in KEY_ID_TO_SWARM_MATRIX.items()}
+                if is_swarm
+                else {str(k): int(v) for k, v in KEY_ID_TO_LED.items()}
+            )
+            self._send_json(200, {
+                "ok": True,
+                "deviceModel": CONTROLLER.device_model,
+                "ledCount": 122 if CONTROLLER.device_model == "trimode_75" else (4 if CONTROLLER.device_model == "lenovo_loq" else EVISION_BUF_LEDS),
+                "keyIdToLed": led_map,
+            }, origin)
+        else:
+            self._send_json(404, {"error": "Not found"}, origin)
+
+    def do_POST(self):
+        ok, origin = self._is_trusted_request()
+        if not ok:
+            self._send_json(403, {"error": "Forbidden origin"})
+            return
+
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        if not ctype.startswith("application/json"):
+            self._send_json(415, {"error": "Content-Type must be application/json"}, origin)
+            return
+
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self._send_json(400, {"error": "Invalid Content-Length"}, origin)
+            return
+        if length < 0:
+            self._send_json(400, {"error": "Invalid Content-Length"}, origin)
+            return
+        if length > MAX_BODY_BYTES:
+            self._send_json(413, {"error": "Payload too large"}, origin)
+            return
+
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except Exception:
+            self._send_json(400, {"error": "Invalid JSON"}, origin)
+            return
+        if not isinstance(data, dict):
+            self._send_json(400, {"error": "JSON body must be an object"}, origin)
+            return
+
+        try:
+            if self.path == "/api/mode":
+                mode = data.get("mode", "keybloom")
+                params = data.get("params", {})
+                brightness = data.get("brightness")
+                paused = data.get("paused")
+                preferred_device = data.get("deviceModel")
+                CONTROLLER.set_mode(
+                    mode,
+                    params=params,
+                    brightness=brightness,
+                    paused=paused,
+                    preferred_device=preferred_device,
+                )
+                self._send_json(200, {"ok": True, **CONTROLLER.get_status()}, origin)
+            elif self.path == "/api/custom-keys":
+                keys = data.get("keys", {})
+                brightness = data.get("brightness")
+                preferred_device = data.get("deviceModel")
+                CONTROLLER.set_custom_keys(keys, brightness=brightness, preferred_device=preferred_device)
+                self._send_json(200, {"ok": True, **CONTROLLER.get_status()}, origin)
+            elif self.path == "/api/loq-calibration":
+                cal_res = CONTROLLER.set_loq_calibration(data)
+                self._send_json(200, {"ok": True, **cal_res}, origin)
+            elif self.path == "/api/external-calibration":
+                cal_res = CONTROLLER.set_external_calibration(data)
+                self._send_json(200, {"ok": True, **cal_res}, origin)
+            elif self.path == "/api/laptop-capability":
+                cap_res = CONTROLLER.set_laptop_capability(data.get("override", "auto"))
+                self._send_json(200, {"ok": True, "capability": cap_res, **CONTROLLER.get_status()}, origin)
+            elif self.path == "/api/reset":
+                CONTROLLER.reset()
+                self._send_json(200, {"ok": True, **CONTROLLER.get_status()}, origin)
+            else:
+                self._send_json(404, {"error": "Not found"}, origin)
+        except ValueError as ve:
+            self._send_json(400, {"error": str(ve)}, origin)
+
+
+def main():
+    # Attach process once at startup to WinSta0 + DPI-aware mode so screen sync never captures black!
+    # Also run at BELOW_NORMAL_PRIORITY_CLASS so foreground games (PUBG PC, etc.) never drop frames.
+    try:
+        hw = ctypes.windll.user32.OpenWindowStationW("WinSta0", False, 0x37F)
+        if hw:
+            ctypes.windll.user32.SetProcessWindowStation(hw)
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.SetPriorityClass(k32.GetCurrentProcess(), 0x00004000)
+    except Exception:
+        pass
+
+    port = int(os.environ.get("AURASYNC_BRIDGE_PORT", "8765"))
+    server = ThreadingHTTPServer(("127.0.0.1", port), BridgeHandler)
+
+    def _sig_handler(sig, frame):
+        CONTROLLER.reset()
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, _sig_handler)
+    signal.signal(signal.SIGTERM, _sig_handler)
+
+    detected = pick_active_device("auto", force=True)
+    dev_desc = f"{detected[0]} via {detected[1].upper()} (VID 0x{detected[2]:04X} / PID 0x{detected[3]:04X})" if detected else "None (Offline Preview)"
+    print("=" * 64)
+    print("  AuraSync Hub - Multi-Keyboard USB HID Bridge Server")
+    print(f"  Listening on: http://127.0.0.1:{port}")
+    print(f"  Keyboard Detected: {dev_desc}")
+    print("  Running in background. Control via AuraSync Hub Web Controller.")
+    print("=" * 64)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        CONTROLLER.reset()
+        server.server_close()
+        print("\n[+] Bridge stopped and keyboard restored.")
+
+
+if __name__ == "__main__":
+    main()
