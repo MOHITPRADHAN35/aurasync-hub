@@ -409,42 +409,46 @@ describe("Hardware Adapter, Disconnection, Reconnection, Sync & Profile Persiste
     ctrl.unmount();
   });
 
-  it("testHardwareColor sends immediate #FFFFFF custom-keys frame to lenovo_loq without stale closure", async () => {
-    const customBodies: Array<{ deviceModel?: string; keys?: Record<string, string> }> = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        if (url.endsWith("/api/custom-keys") && init?.method === "POST") {
-          customBodies.push(
-            JSON.parse(String(init.body ?? "{}")) as { deviceModel?: string; keys?: Record<string, string> }
-          );
-        }
-        return new Response(
-          JSON.stringify({
+  it("restores the saved bridge URL and active profile on remount", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 503 })));
+    const first = mountControllerHook();
+    act(() => {
+      first.current.switchProfile("Gaming");
+      first.current.setBridgeUrl("http://127.0.0.1:8778");
+    });
+    first.unmount();
+
+    const second = mountControllerHook();
+    await act(async () => {});
+    expect(second.current.activeProfile).toBe("Gaming");
+    expect(second.current.bridgeUrl).toBe("http://127.0.0.1:8778");
+    second.unmount();
+  });
+
+  it("shows the calibrated bridge output for the live Lenovo painter", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      const data = url.endsWith("/api/preview")
+        ? { ok: true, mode: "custom", keys: { 0: "#EBE0FF" } }
+        : {
             ok: true,
             connected: true,
+            hardwareConfirmed: true,
             deviceModel: "lenovo_loq",
             availableDevices: ["lenovo_loq"],
             activeMode: "custom",
-            hardwareConfirmed: true,
             workerAlive: true,
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } }
-        );
-      })
-    );
+          };
+      return new Response(JSON.stringify(data));
+    }));
 
     const ctrl = mountControllerHook();
     await act(async () => {
-      await ctrl.current.testHardwareColor("#FFFFFF", "lenovo_loq");
+      ctrl.current.setMode("custom");
+      ctrl.current.setSelectedDevice("lenovo_loq");
     });
-
-    expect(customBodies.length).toBe(1);
-    expect(customBodies[0]?.deviceModel).toBe("lenovo_loq");
-    const sentColors = Object.values(customBodies[0]?.keys ?? {});
-    expect(sentColors.length).toBeGreaterThan(0);
-    expect(sentColors.every((hex) => hex === "#FFFFFF")).toBe(true);
+    await act(async () => ctrl.current.pushToHardware(true));
+    expect(ctrl.current.previewFrame[0]).toBe("#EBE0FF");
     ctrl.unmount();
   });
 
@@ -536,7 +540,8 @@ describe("Hardware Adapter, Disconnection, Reconnection, Sync & Profile Persiste
 
   it("CalibrationDialog targets lenovo_loq, sends valid preset keys, tests Purple/Blue/Spectrum, and preserves existing sliders on wheel changes", async () => {
     const loqPosts: Array<Record<string, unknown>> = [];
-    const customPosts: Array<{ deviceModel?: string; keys?: Record<string, string> }> = [];
+    const testPosts: Array<{ target: string; deviceModel: string; color: string }> = [];
+    const customPosts: unknown[] = [];
     let serverCal = { rGain: 0.92, gGain: 0.88, bGain: 1.0, gamma: 2.05, saturation: 1.4 };
 
     vi.stubGlobal(
@@ -544,13 +549,11 @@ describe("Hardware Adapter, Disconnection, Reconnection, Sync & Profile Persiste
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
         if (url.endsWith("/api/custom-keys") && init?.method === "POST") {
-          customPosts.push(
-            JSON.parse(String(init.body ?? "{}")) as { deviceModel?: string; keys?: Record<string, string> }
-          );
-          return new Response(JSON.stringify({ ok: true, connected: true, hardwareConfirmed: true }), {
-            status: 200,
-            headers: { "Content-Type": "application/json" },
-          });
+          customPosts.push(init.body);
+        }
+        if (url.endsWith("/api/calibration-test") && init?.method === "POST") {
+          testPosts.push(JSON.parse(String(init.body)));
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
         }
         if (url.endsWith("/api/loq-calibration") && init?.method === "POST") {
           const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
@@ -624,7 +627,8 @@ describe("Hardware Adapter, Disconnection, Reconnection, Sync & Profile Persiste
       await Promise.resolve();
     });
 
-    expect(latest.selectedDevice).toBe("all");
+    expect(latest.selectedDevice).toBe("auto");
+    act(() => latest.setSelectedDevice("all"));
 
     const wheel = document.body.querySelector('[aria-label="Keyboard RGB White Balance Color Wheel"]') as HTMLElement | null;
     expect(wheel).not.toBeNull();
@@ -640,8 +644,10 @@ describe("Hardware Adapter, Disconnection, Reconnection, Sync & Profile Persiste
     });
 
     expect(loqPosts.length).toBeGreaterThanOrEqual(1);
-    expect(loqPosts[loqPosts.length - 1]?.["gamma"]).toBe(2.05);
-    expect(loqPosts[loqPosts.length - 1]?.["saturation"]).toBe(1.4);
+    expect(loqPosts.at(-1)).toEqual(expect.objectContaining({ rGain: expect.any(Number) }));
+    expect(loqPosts.at(-1)).not.toHaveProperty("gamma");
+    expect(loqPosts.at(-1)).not.toHaveProperty("saturation");
+    expect(serverCal).toMatchObject({ gamma: 2.05, saturation: 1.4 });
 
     const coolBtn = Array.from(document.body.querySelectorAll("button")).find((b) =>
       b.textContent?.includes("Cool White")
@@ -676,8 +682,7 @@ describe("Hardware Adapter, Disconnection, Reconnection, Sync & Profile Persiste
       await Promise.resolve();
       await Promise.resolve();
     });
-    expect(customPosts.length).toBeGreaterThanOrEqual(1);
-    expect(Object.values(customPosts[customPosts.length - 1]?.keys ?? {}).every((v) => v === "#8B00FF")).toBe(true);
+    expect(testPosts.at(-1)).toMatchObject({ target: "loq", deviceModel: "lenovo_loq", color: "#8B00FF" });
 
     const spectrumBtn = Array.from(document.body.querySelectorAll("button")).find((b) =>
       b.textContent?.includes("All Colors Spectrum")
@@ -688,8 +693,11 @@ describe("Hardware Adapter, Disconnection, Reconnection, Sync & Profile Persiste
       await Promise.resolve();
       await Promise.resolve();
     });
-    const specValues = new Set(Object.values(customPosts[customPosts.length - 1]?.keys ?? {}));
-    expect(specValues.size).toBeGreaterThanOrEqual(3);
+    expect(testPosts.at(-1)).toMatchObject({ target: "loq", deviceModel: "lenovo_loq", color: "spectrum" });
+    expect(customPosts).toEqual([]);
+    expect(latest.mode).toBe("keybloom");
+    expect(latest.live).toBe(false);
+    expect(latest.selectedDevice).toBe("all");
 
     act(() => {
       root.unmount();
@@ -812,6 +820,12 @@ describe("Hardware Adapter, Disconnection, Reconnection, Sync & Profile Persiste
       await Promise.resolve();
     });
     expect(resetCalls).toBe(1);
+    expect(latest.live).toBe(false);
+    const modeCountAfterReset = modePosts.length;
+    await act(async () => {
+      await new Promise((resolve) => window.setTimeout(resolve, 200));
+    });
+    expect(modePosts).toHaveLength(modeCountAfterReset);
 
     act(() => {
       root.unmount();

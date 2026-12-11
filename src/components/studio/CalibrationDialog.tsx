@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Laptop, Radio, Sun, Usb } from "lucide-react";
 import { LoqColorWheel } from "@/components/LoqColorWheel";
 import { RangeControl } from "@/components/studio/controls";
@@ -15,6 +15,8 @@ import {
   getLoqCalibration,
   setExternalCalibration,
   setLoqCalibration,
+  testCalibrationOnBridge,
+  type CalibrationPatch,
   type CalibrationTarget,
   type LoqCalibration,
 } from "@/lib/hardwareBridge";
@@ -24,17 +26,31 @@ const DEFAULT_LOQ_CAL: LoqCalibration = {
   rGain: 0.92,
   gGain: 0.88,
   bGain: 1.0,
-  gamma: 1.65,
-  saturation: 1.18,
+  gamma: 1.4,
+  saturation: 1.2,
 };
 
 const DEFAULT_EXT_CAL: LoqCalibration = {
   rGain: 1.0,
-  gGain: 1.0,
+  gGain: 0.96,
   bGain: 1.0,
-  gamma: 1.75,
-  saturation: 1.45,
+  gamma: 1.35,
+  saturation: 1.35,
 };
+
+const defaultCalibration = { loq: DEFAULT_LOQ_CAL, external: DEFAULT_EXT_CAL };
+const readCalibration = { loq: getLoqCalibration, external: getExternalCalibration };
+const writeCalibration = { loq: setLoqCalibration, external: setExternalCalibration };
+const defaultStatus = { loq: "", external: "" };
+
+function calibrationQueue(saved: LoqCalibration) {
+  return {
+    saved,
+    pending: null as CalibrationPatch | null,
+    running: null as Promise<void> | null,
+    revision: 0,
+  };
+}
 
 const LOQ_PRESET_LABELS = [
   { key: "balanced", label: "Balanced White" },
@@ -77,158 +93,109 @@ export function CalibrationDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const [target, setTarget] = useState<CalibrationTarget>(
-    c.keyboardModel === "lenovo_loq" ? "loq" : "external"
+    c.keyboardModel === "lenovo_loq" ? "loq" : "external",
   );
-  const [loqCal, setLoqCal] = useState<LoqCalibration>(DEFAULT_LOQ_CAL);
-  const [extCal, setExtCal] = useState<LoqCalibration>(DEFAULT_EXT_CAL);
-  const [status, setStatus] = useState("");
+  const [profiles, setProfiles] = useState(defaultCalibration);
+  const [status, setStatus] = useState(defaultStatus);
+  const [testing, setTesting] = useState(false);
   const wasOpenRef = useRef(false);
-  const loqCalRef = useRef<LoqCalibration>(DEFAULT_LOQ_CAL);
-  const extCalRef = useRef<LoqCalibration>(DEFAULT_EXT_CAL);
-  const patchInFlightRef = useRef(false);
-  const queuedPatchRef = useRef<{
-    target: CalibrationTarget;
-    patch: Partial<LoqCalibration> & { preset?: string };
-  } | null>(null);
-
-  loqCalRef.current = loqCal;
-  extCalRef.current = extCal;
-
-  const ensureTargetRouting = useCallback(
-    (calibTarget: CalibrationTarget) => {
-      const avail = c.bridgeStatus.availableDevices ?? [];
-      if (calibTarget === "loq") {
-        if (!avail.includes("lenovo_loq")) return;
-        if (c.selectedDevice !== "lenovo_loq" && c.selectedDevice !== "all") {
-          const hasExternal = avail.some((d) => d !== "lenovo_loq");
-          c.setSelectedDevice(hasExternal ? "all" : "lenovo_loq");
-        }
-      } else {
-        const hasExternal = avail.some((d) => d !== "lenovo_loq");
-        if (hasExternal && c.selectedDevice === "lenovo_loq") {
-          c.setSelectedDevice(avail.includes("lenovo_loq") ? "all" : "auto");
-        }
-      }
-    },
-    [c]
-  );
+  const queues = useRef({
+    loq: calibrationQueue(DEFAULT_LOQ_CAL),
+    external: calibrationQueue(DEFAULT_EXT_CAL),
+  });
 
   useEffect(() => {
-    const opening = open && !wasOpenRef.current;
-    wasOpenRef.current = open;
-    if (!open) return;
-    if (opening) {
+    if (open && !wasOpenRef.current) {
       setTarget(c.keyboardModel === "lenovo_loq" ? "loq" : "external");
+      setStatus(defaultStatus);
     }
-    if (!c.bridgeStatus.reachable) return;
-    void (async () => {
-      const [loqRes, extRes] = await Promise.all([
-        getLoqCalibration(c.bridgeUrl),
-        getExternalCalibration(c.bridgeUrl),
-      ]);
-      if (loqRes.ok && loqRes.calibration) {
-        loqCalRef.current = loqRes.calibration;
-        setLoqCal(loqRes.calibration);
-      }
-      if (extRes.ok && extRes.calibration) {
-        extCalRef.current = extRes.calibration;
-        setExtCal(extRes.calibration);
-      }
-    })();
-  }, [open, c.bridgeStatus.reachable, c.bridgeUrl, c.keyboardModel]);
+    wasOpenRef.current = open;
+  }, [open, c.keyboardModel]);
 
-  const activeCal = target === "loq" ? loqCal : extCal;
+  useEffect(() => {
+    if (!open || !c.bridgeStatus.reachable) return;
+    let cancelled = false;
+    for (const key of ["loq", "external"] as const) {
+      const queue = queues.current[key];
+      const revision = queue.revision;
+      if (queue.running) continue;
+      void readCalibration[key](c.bridgeUrl).then((result) => {
+        if (cancelled || revision !== queue.revision || !result.calibration) return;
+        const calibration = result.calibration;
+        queue.saved = calibration;
+        setProfiles((previous) => ({ ...previous, [key]: calibration }));
+      });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [open, c.bridgeStatus.reachable, c.bridgeUrl]);
+
+  const activeCal = profiles[target];
   const presets = target === "loq" ? LOQ_PRESET_LABELS : EXT_PRESET_LABELS;
 
-  const flushPatch = useCallback(
-    async (t: CalibrationTarget, patch: Partial<LoqCalibration> & { preset?: string }) => {
-      if (patchInFlightRef.current) {
-        queuedPatchRef.current = {
-          target: t,
-          patch:
-            queuedPatchRef.current?.target === t && !patch.preset && !queuedPatchRef.current.patch.preset
-              ? { ...queuedPatchRef.current.patch, ...patch }
-              : patch,
-        };
-        return;
+  async function saveQueuedEdits(key: CalibrationTarget) {
+    const queue = queues.current[key];
+    while (queue.pending) {
+      const patch = queue.pending;
+      queue.pending = null;
+      const result = await writeCalibration[key](c.bridgeUrl, patch);
+      if (result.calibration) queue.saved = result.calibration;
+      if (!queue.pending) {
+        setProfiles((previous) => ({ ...previous, [key]: queue.saved }));
+        setStatus((previous) => ({
+          ...previous,
+          [key]: result.ok
+            ? "Calibration saved."
+            : (result.error ?? "Calibration could not be saved."),
+        }));
       }
-      patchInFlightRef.current = true;
-      try {
-        if (t === "loq") {
-          const res = await setLoqCalibration(c.bridgeUrl, patch);
-          if (res.ok && res.calibration) {
-            if (!queuedPatchRef.current) {
-              loqCalRef.current = res.calibration;
-              setLoqCal(res.calibration);
-            }
-            setStatus("Lenovo LOQ calibration saved & applied.");
-          } else {
-            setStatus(res.error ?? "Updated locally (bridge offline).");
-          }
-        } else {
-          const res = await setExternalCalibration(c.bridgeUrl, patch);
-          if (res.ok && res.calibration) {
-            if (!queuedPatchRef.current) {
-              extCalRef.current = res.calibration;
-              setExtCal(res.calibration);
-            }
-            setStatus("External keyboard vivid calibration saved & applied.");
-          } else {
-            setStatus(res.error ?? "Updated locally (bridge offline).");
-          }
-        }
-      } finally {
-        patchInFlightRef.current = false;
-        const queued = queuedPatchRef.current;
-        queuedPatchRef.current = null;
-        if (queued) {
-          void flushPatch(queued.target, queued.patch);
-        }
-      }
-    },
-    [c.bridgeUrl]
-  );
+    }
+  }
 
-  function applyPatch(patch: Partial<LoqCalibration> & { preset?: string }) {
-    let payload: Partial<LoqCalibration> & { preset?: string } = patch;
-    ensureTargetRouting(target);
+  function applyPatch(patch: CalibrationPatch) {
+    const queue = queues.current[target];
+    queue.revision += 1;
+    queue.pending = patch.preset ? patch : { ...queue.pending, ...patch };
     if (!patch.preset) {
-      if (target === "loq") {
-        const next = { ...loqCalRef.current, ...patch };
-        loqCalRef.current = next;
-        setLoqCal(next);
-        payload = next;
-      } else {
-        const next = { ...extCalRef.current, ...patch };
-        extCalRef.current = next;
-        setExtCal(next);
-        payload = next;
-      }
+      setProfiles((previous) => ({
+        ...previous,
+        [target]: { ...previous[target], ...patch },
+      }));
     }
-    void flushPatch(target, payload);
-  }
-
-  function resolveTestDevice() {
-    if (target === "loq") {
-      return c.selectedDevice === "all" ? "all" : "lenovo_loq";
+    if (!queue.running) {
+      queue.running = saveQueuedEdits(target).finally(() => {
+        queue.running = null;
+      });
     }
-    return c.selectedDevice === "lenovo_loq" ? "auto" : c.selectedDevice;
   }
 
-  async function testColor(hex: string, label = hex) {
-    const devPref = resolveTestDevice();
-    await c.testHardwareColor(hex, devPref);
-    setStatus(
-      `Sent ${label} (${hex}) test frame to ${target === "loq" ? "Lenovo LOQ" : "External Keyboard"}.`
-    );
-  }
-
-  async function testSpectrum() {
-    const devPref = resolveTestDevice();
-    await c.testHardwareSpectrum(devPref);
-    setStatus(
-      `Sent Purple / Blue / Spectrum test pattern to ${target === "loq" ? "Lenovo LOQ" : "External Keyboard"}.`
-    );
+  async function testColor(color: string, label = color) {
+    const targetLabel = target === "loq" ? "Lenovo LOQ" : "external keyboard";
+    const deviceModel =
+      target === "loq"
+        ? "lenovo_loq"
+        : c.selectedDevice === "trimode_75" || c.selectedDevice === "evision_98"
+          ? c.selectedDevice
+          : "auto";
+    setTesting(true);
+    try {
+      await queues.current[target].running;
+      const result = await testCalibrationOnBridge(c.bridgeUrl, {
+        target,
+        deviceModel,
+        color,
+        brightness: c.brightness,
+      });
+      setStatus((previous) => ({
+        ...previous,
+        [target]: result.ok
+          ? "Sent " + label + " test to " + targetLabel + "."
+          : "Test failed: " + (result.error ?? "Bridge offline"),
+      }));
+    } finally {
+      setTesting(false);
+    }
   }
 
   return (
@@ -256,10 +223,7 @@ export function CalibrationDialog({
               variant={target === "loq" ? "default" : "outline"}
               size="sm"
               className="gap-1.5 text-xs"
-              onClick={() => {
-                setTarget("loq");
-                ensureTargetRouting("loq");
-              }}
+              onClick={() => setTarget("loq")}
             >
               <Laptop className="size-3.5" />
               Lenovo LOQ (Laptop)
@@ -269,10 +233,7 @@ export function CalibrationDialog({
               variant={target === "external" ? "default" : "outline"}
               size="sm"
               className="gap-1.5 text-xs"
-              onClick={() => {
-                setTarget("external");
-                ensureTargetRouting("external");
-              }}
+              onClick={() => setTarget("external")}
             >
               <Usb className="size-3.5" />
               External Keyboard (USB / 2.4G / BT)
@@ -284,6 +245,7 @@ export function CalibrationDialog({
               variant="outline"
               size="sm"
               className="gap-1.5 text-[11px]"
+              disabled={testing}
               onClick={() => void testColor("#FFFFFF", "White")}
             >
               <Radio className="size-3.5 text-primary" />
@@ -296,9 +258,9 @@ export function CalibrationDialog({
           <div className="flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-xs text-muted-foreground">
             <Sun className="size-4 shrink-0 text-primary" />
             <span>
-              Laptop is currently in <strong className="text-foreground">White Backlit</strong> mode;
-              white luminance is driven directly. Switch to Force RGB in Bridge Settings to tune
-              4-zone white balance.
+              Laptop is currently in <strong className="text-foreground">White Backlit</strong>{" "}
+              mode; white luminance is driven directly. Switch to Force RGB in Bridge Settings to
+              tune 4-zone white balance.
             </span>
           </div>
         )}
@@ -322,20 +284,23 @@ export function CalibrationDialog({
           <LoqColorWheel
             calibration={activeCal}
             onChangeGains={(gains) => applyPatch(gains)}
-            onTestWhite={() => void testColor("#FFFFFF", "White")}
+            onTestWhite={() => {
+              if (!testing) void testColor("#FFFFFF", "White");
+            }}
           />
 
           <div className="space-y-2 rounded-xl border border-border bg-card p-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-[11px] font-medium text-foreground">
-                Live Test Color on Keyboard (Purple, Blue &amp; All)
+                Test colors for 8 seconds
               </span>
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
                 className="h-7 px-2.5 text-[11px]"
-                onClick={() => void testSpectrum()}
+                disabled={testing}
+                onClick={() => void testColor("spectrum", "spectrum")}
               >
                 All Colors Spectrum
               </Button>
@@ -345,6 +310,7 @@ export function CalibrationDialog({
                 <button
                   key={sw.hex}
                   type="button"
+                  disabled={testing}
                   onClick={() => void testColor(sw.hex, sw.label)}
                   className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-2 py-1 text-[11px] text-foreground transition-colors hover:border-primary/60"
                 >
@@ -363,7 +329,7 @@ export function CalibrationDialog({
               label="Contrast Gamma"
               value={activeCal.gamma}
               min={0.6}
-              max={2.4}
+              max={2.8}
               step={0.05}
               digits={2}
               onChange={(gamma) => applyPatch({ gamma })}
@@ -371,7 +337,7 @@ export function CalibrationDialog({
             <RangeControl
               label="Chroma / Vividness"
               value={activeCal.saturation}
-              min={0.6}
+              min={0.5}
               max={2.0}
               step={0.05}
               digits={2}
@@ -380,9 +346,9 @@ export function CalibrationDialog({
             />
           </div>
 
-          {status && (
+          {status[target] && (
             <p className="font-mono text-[11px] text-primary" role="status">
-              {status}
+              {status[target]}
             </p>
           )}
         </div>

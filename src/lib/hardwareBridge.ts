@@ -286,6 +286,35 @@ export type LoqCalibration = {
 };
 
 export type CalibrationTarget = "loq" | "external";
+export type CalibrationPatch = Partial<LoqCalibration> & { preset?: string };
+
+async function postCalibration<T>(baseUrl: string, endpoint: string, payload: unknown): Promise<T> {
+  if (!isValidLocalBridgeUrl(baseUrl)) {
+    throw new Error("Only 127.0.0.1 / localhost bridge URLs allowed");
+  }
+  const response = await fetchWithTimeout(baseUrl.replace(/\/+$/, "") + endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok || body?.ok !== true) {
+    throw new Error(typeof body?.error === "string" ? body.error : "Bridge response " + response.status);
+  }
+  return body as T;
+}
+
+export async function testCalibrationOnBridge(
+  baseUrl: string,
+  payload: { target: CalibrationTarget; deviceModel: DevicePreference; color: string; brightness: number },
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    await postCalibration(baseUrl, "/api/calibration-test", payload);
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : "Bridge offline" };
+  }
+}
 
 async function getCalibrationEndpoint(
   baseUrl: string,
@@ -307,32 +336,24 @@ async function getCalibrationEndpoint(
 async function setCalibrationEndpoint(
   baseUrl: string,
   target: CalibrationTarget,
-  payload: Partial<LoqCalibration> & { preset?: string }
+  payload: CalibrationPatch,
 ): Promise<{ ok: boolean; calibration?: LoqCalibration; error?: string }> {
-  if (!isValidLocalBridgeUrl(baseUrl)) {
-    return { ok: false, error: "Only 127.0.0.1 / localhost bridge URLs allowed" };
-  }
-  const ep = target === "external" ? "/api/external-calibration" : "/api/loq-calibration";
   try {
-    const res = await fetchWithTimeout(`${baseUrl.replace(/\/+$/, "")}${ep}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
-    const data = await res.json();
+    const endpoint = target === "external" ? "/api/external-calibration" : "/api/loq-calibration";
+    const data = await postCalibration<{ calibration?: LoqCalibration }>(baseUrl, endpoint, payload);
+    if (!data.calibration) throw new Error("Bridge did not return the saved calibration");
     return { ok: true, calibration: data.calibration };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : "Bridge offline" };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : "Bridge offline" };
   }
 }
 
 export const getLoqCalibration = (baseUrl: string) => getCalibrationEndpoint(baseUrl, "loq");
-export const setLoqCalibration = (baseUrl: string, payload: Partial<LoqCalibration> & { preset?: string }) =>
+export const setLoqCalibration = (baseUrl: string, payload: CalibrationPatch) =>
   setCalibrationEndpoint(baseUrl, "loq", payload);
 
 export const getExternalCalibration = (baseUrl: string) => getCalibrationEndpoint(baseUrl, "external");
-export const setExternalCalibration = (baseUrl: string, payload: Partial<LoqCalibration> & { preset?: string }) =>
+export const setExternalCalibration = (baseUrl: string, payload: CalibrationPatch) =>
   setCalibrationEndpoint(baseUrl, "external", payload);
 
 export async function setLaptopCapabilityOverride(

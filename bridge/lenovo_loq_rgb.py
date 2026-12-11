@@ -16,6 +16,7 @@ from ctypes import wintypes
 import json
 import math
 import os
+import tempfile
 import hid
 
 ITE_VID = 0x048D
@@ -92,11 +93,20 @@ def load_calibration(path: str = _CALIBRATION_PATH, presets=None, default=None) 
 
 def save_calibration(raw_cfg, path: str = _CALIBRATION_PATH, presets=None, default=None) -> dict:
     clean = sanitize_calibration(raw_cfg, presets=presets, default=default)
+    temporary = None
     try:
-        with open(path, "w", encoding="utf-8") as f:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=os.path.dirname(os.path.abspath(path)),
+            prefix=".calibration-", delete=False,
+        ) as f:
+            temporary = f.name
             json.dump(clean, f, indent=2)
-    except Exception:
-        pass
+            f.write("\n")
+        os.replace(temporary, path)
+        temporary = None
+    finally:
+        if temporary is not None:
+            os.unlink(temporary)
     return clean
 
 
@@ -251,12 +261,15 @@ class LenovoLOQKeyboard:
         self.path = path
         print(f"[Lenovo LOQ] Connected 4-Zone RGB (VID=0x{vid:04X} PID=0x{pid:04X} cal={self.calibration})")
 
-    def send_zones(self, zones_rgb, force: bool = False, apply_calibration: bool = True):
-        """Send 4 static RGB zone colors with calibration + frame deduplication."""
+    def output_colors(self, zones_rgb):
+        return [calibrate_zone_rgb(r, g, b, self.calibration) for r, g, b in zones_rgb]
+
+    def send_zones(self, zones_rgb, force: bool = False, apply_calibration: bool = True) -> bool:
+        """Send a static frame and return whether a report was written."""
         if not self.dev:
-            return
+            raise OSError("Lenovo RGB device is not connected.")
         cal_zones = (
-            [calibrate_zone_rgb(r, g, b, self.calibration) for r, g, b in zones_rgb]
+            self.output_colors(zones_rgb)
             if apply_calibration
             else [(int(r), int(g), int(b)) for r, g, b in zones_rgb]
         )
@@ -269,9 +282,11 @@ class LenovoLOQKeyboard:
             hw_brightness=hw_bright,
         )
         if not force and pkt == self._last_pkt:
-            return
-        self.dev.send_feature_report(pkt)
+            return False
+        if self.dev.send_feature_report(pkt) != len(pkt):
+            raise OSError("Lenovo RGB feature report was not fully written.")
         self._last_pkt = pkt
+        return True
 
     def set_hardware_effect(
         self,
@@ -469,16 +484,19 @@ class WhiteBacklitLaptopKeyboard:
             raise OSError("White-backlight hardware controller unavailable on this device.")
         self.dev = True
 
-    def send_zones(self, zones_rgb, force: bool = False, apply_calibration: bool = False):
-        if self.rgb_fallback is not None:
-            # Monochrome luminance projection when RGB hardware is present with white-backlit mode
-            lums = [int(max(0, min(255, round(0.299 * r + 0.587 * g + 0.114 * b)))) for r, g, b in zones_rgb]
-            mono_zones = [(l, l, l) for l in lums]
-            self.rgb_fallback.send_zones(mono_zones, force=force, apply_calibration=apply_calibration)
-            return
+    def output_colors(self, zones_rgb):
+        lums = [int(max(0, min(255, round(0.299 * r + 0.587 * g + 0.114 * b)))) for r, g, b in zones_rgb]
+        return [(level, level, level) for level in lums]
 
+    def send_zones(self, zones_rgb, force: bool = False, apply_calibration: bool = False) -> bool:
+        if not self.dev:
+            raise OSError("White-backlight controller is not connected.")
+        if self.rgb_fallback is not None:
+            return self.rgb_fallback.send_zones(
+                self.output_colors(zones_rgb), force=force, apply_calibration=apply_calibration
+            )
         if not zones_rgb:
-            return
+            return False
         peak_lum = max(0.299 * r + 0.587 * g + 0.114 * b for r, g, b in zones_rgb)
         if self.white_levels >= 2:
             level = 0 if peak_lum < 22 else (1 if peak_lum < 145 else 2)
@@ -490,10 +508,11 @@ class WhiteBacklitLaptopKeyboard:
             ioctl = IOCTL_ENERGY_SETTINGS
 
         if not force and level == self._last_level:
-            return
+            return False
         if _energy_drv_ioctl(ioctl, cmd) is None:
             raise OSError("EnergyDrv white-backlight IOCTL rejected.")
         self._last_level = level
+        return True
 
     def end_direct(self):
         if self.rgb_fallback is not None:

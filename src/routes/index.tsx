@@ -403,6 +403,7 @@ function Index() {
           }}
         />
         <CalibrationDialog
+          key={c.bridgeUrl}
           controller={c}
           open={calibrationOpen}
           onOpenChange={setCalibrationOpen}

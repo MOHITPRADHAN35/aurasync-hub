@@ -1,7 +1,7 @@
 {
-  "rGain": 0.25,
-  "gGain": 0.28,
+  "rGain": 0.92,
+  "gGain": 0.88,
   "bGain": 1.0,
-  "gamma": 0.6,
-  "saturation": 2.0
+  "gamma": 1.4,
+  "saturation": 1.2
 }

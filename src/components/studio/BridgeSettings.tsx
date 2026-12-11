@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
   Cpu,
@@ -54,6 +54,9 @@ export function BridgeSettings({
   const [url, setUrl] = useState(c.bridgeUrl);
   const [error, setError] = useState("");
   const file = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (open) setUrl(c.bridgeUrl);
+  }, [open, c.bridgeUrl]);
 
   function save() {
     if (!isValidLocalBridgeUrl(url)) {

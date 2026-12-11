@@ -12,6 +12,7 @@ Endpoints:
   POST /api/custom-keys       -> Set per-key custom hex colors { keys: { "0": "#RRGGBB", ... }, brightness: 100 }
   GET/POST /api/loq-calibration
   GET/POST /api/external-calibration
+  POST /api/calibration-test   -> Temporarily display one test color or spectrum on one keyboard
   POST /api/laptop-capability -> Override auto-detected RGB vs white-backlit laptop capability
   POST /api/reset             -> Stop streaming & restore hardware default lighting
 """
@@ -19,9 +20,11 @@ Endpoints:
 import atexit
 import ctypes
 from ctypes import wintypes
+from dataclasses import dataclass, field
 import json
 import math
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -478,6 +481,9 @@ def pick_active_device(preferred="auto", force=False):
     if preferred == "trimode_75" and swarm is not None:
         return ("trimode_75", swarm[0], swarm[1], swarm[2])
 
+    if preferred in ("lenovo_loq", "evision_98", "trimode_75"):
+        return None
+
     # Auto & "all" priority: external wired -> external wireless -> built-in laptop backlight
     if swarm is not None and swarm[0] == "wired":
         return ("trimode_75", swarm[0], swarm[1], swarm[2])
@@ -510,6 +516,17 @@ def is_vendor_rgb_driver_running(device_model=None):
         return False
 
 
+@dataclass
+class CalibrationTest:
+    model: str
+    keyboard: LenovoLOQKeyboard | TriMode75Keyboard | Evision98Keyboard
+    owns_keyboard: bool
+    color: tuple[int, int, int] | None
+    brightness: int
+    expires: float
+    stop: threading.Event = field(default_factory=threading.Event)
+
+
 class AuraSyncBridgeController:
     def __init__(self):
         self.lock = threading.Lock()
@@ -536,6 +553,7 @@ class AuraSyncBridgeController:
 
         self.kb = None
         self.loq_kb = None  # Secondary mirror for "all" dual-sync mode
+        self.calibration_test: CalibrationTest | None = None
         self.last_error = None
         self.hardware_confirmed = False
         self.last_write_time = None
@@ -582,6 +600,12 @@ class AuraSyncBridgeController:
             if picked is None:
                 raise RuntimeError("No supported keyboard detected (98% EVision, 75% Tri-Mode, or Laptop Backlight).")
             model, transport, vid, pid = picked
+            if (
+                self.calibration_test
+                and self.calibration_test.owns_keyboard
+                and (self.calibration_test.model == model or self.preferred_device == "all")
+            ):
+                self._clear_calibration_test_locked()
             cap_info = self._get_laptop_capability(force=True)
             want_white = cap_info.get("effectiveCapability") == "white-backlit"
             has_laptop_hw = bool(cap_info.get("hasRgb") or int(cap_info.get("whiteLevels") or 0) > 0)
@@ -598,6 +622,8 @@ class AuraSyncBridgeController:
                 )
                 if same_model:
                     if self.loq_kb is not None and isinstance(self.loq_kb, WhiteBacklitLaptopKeyboard) != want_white:
+                        if self._is_testing_keyboard(self.loq_kb):
+                            self._clear_calibration_test_locked()
                         try:
                             self.loq_kb.end_direct()
                             self.loq_kb.close()
@@ -613,6 +639,8 @@ class AuraSyncBridgeController:
                         except Exception:
                             self.loq_kb = None
                     elif (self.preferred_device != "all" or model == "lenovo_loq") and self.loq_kb is not None:
+                        if self._is_testing_keyboard(self.loq_kb):
+                            self._clear_calibration_test_locked()
                         try:
                             self.loq_kb.end_direct()
                             self.loq_kb.close()
@@ -620,6 +648,8 @@ class AuraSyncBridgeController:
                             pass
                         self.loq_kb = None
                     return self.kb
+                if self._is_testing_keyboard(self.kb):
+                    self._clear_calibration_test_locked()
                 try:
                     self.kb.end_direct()
                     self.kb.close()
@@ -673,6 +703,7 @@ class AuraSyncBridgeController:
         self.last_sent_buf = None
         self.last_sent_time = 0.0
         with self.usb_lock:
+            self._clear_calibration_test_locked()
             if self.kb is not None:
                 try:
                     self.kb.end_direct()
@@ -754,7 +785,10 @@ class AuraSyncBridgeController:
             return
 
         with self.usb_lock:
-            if stop_event.is_set() or gen != self.generation or self.kb is not kb:
+            if (
+                stop_event.is_set() or gen != self.generation or self.kb is not kb
+                or self._is_testing_keyboard(kb)
+            ):
                 return
             idx = 0
             total = len(raw_bytes)
@@ -822,7 +856,10 @@ class AuraSyncBridgeController:
             return
 
         with self.usb_lock:
-            if stop_event.is_set() or gen != self.generation or self.kb is not kb:
+            if (
+                stop_event.is_set() or gen != self.generation or self.kb is not kb
+                or self._is_testing_keyboard(kb)
+            ):
                 return
             try:
                 kb.send_matrix_rgb(matrix_colors)
@@ -885,7 +922,11 @@ class AuraSyncBridgeController:
             clean = save_calibration(merged)
             self.loq_calibration = clean
             with self.usb_lock:
-                for target in (self.kb, self.loq_kb):
+                test = self.calibration_test
+                test_keyboard = test.keyboard if test and test.owns_keyboard else None
+                if test and test.model == "lenovo_loq":
+                    test.expires = time.monotonic() + 8.0
+                for target in (self.kb, self.loq_kb, test_keyboard):
                     if isinstance(target, LenovoLOQKeyboard):
                         target.set_calibration(clean, persist=False)
                     elif isinstance(target, WhiteBacklitLaptopKeyboard) and target.rgb_fallback is not None:
@@ -926,7 +967,11 @@ class AuraSyncBridgeController:
                 merged, EXTERNAL_CALIBRATION_PATH, EXTERNAL_CALIBRATION_PRESETS, DEFAULT_EXTERNAL_CALIBRATION
             )
             self.external_calibration = clean
-            self.last_sent_buf = None
+            with self.usb_lock:
+                self.last_sent_buf = None
+                test = self.calibration_test
+                if test and test.model != "lenovo_loq":
+                    test.expires = time.monotonic() + 8.0
             self.custom_wake.set()
             return {"calibration": dict(self.external_calibration), "presets": EXTERNAL_CALIBRATION_PRESETS}
 
@@ -945,34 +990,146 @@ class AuraSyncBridgeController:
         if stop_event.is_set() or gen != self.generation or kb is None:
             return
         scaled = self._scale_zones(zones_rgb, brightness_pct)
-        if update_preview:
-            zone_hex = [f"#{r:02X}{g:02X}{b:02X}" for r, g, b in scaled]
-            self.last_preview = {
-                str(kid): zone_hex[min(3, c // 4)]
-                for kid, (r, c) in SWARM_KEY_GRID.items()
-            }
         with self.usb_lock:
-            if stop_event.is_set() or gen != self.generation:
+            if (
+                stop_event.is_set() or gen != self.generation or self._is_testing_keyboard(kb)
+                or (kb is not self.kb and kb is not self.loq_kb)
+            ):
                 return
             try:
-                kb.send_zones(scaled)
-                if kb is self.kb:
-                    self.hardware_confirmed = True
-                    self.last_write_time = time.time()
+                wrote = kb.send_zones(scaled)
+                if update_preview:
+                    zone_hex = [f"#{r:02X}{g:02X}{b:02X}" for r, g, b in kb.output_colors(scaled)]
+                    self.last_preview = {
+                        str(kid): zone_hex[min(3, c // 4)]
+                        for kid, (r, c) in SWARM_KEY_GRID.items()
+                    }
+                if wrote:
                     self.write_success_count += 1
+                    if kb is self.kb:
+                        self.hardware_confirmed = True
+                        self.last_write_time = time.time()
             except OSError as e:
-                if kb is self.loq_kb:
-                    try:
-                        kb.close()
-                    except Exception:
-                        pass
-                    self.loq_kb = None
-                    self.last_error = f"LOQ mirror paused: {e}"
-                    self.write_error_count += 1
-                else:
+                self.write_error_count += 1
+                if kb is not self.loq_kb:
                     self.hardware_confirmed = False
-                    self.write_error_count += 1
                     raise
+                kb.close()
+                self.loq_kb = None
+                self.last_error = f"LOQ mirror paused: {e}"
+
+    def _is_testing_keyboard(self, keyboard):
+        return self.calibration_test is not None and self.calibration_test.keyboard is keyboard
+
+    def _clear_calibration_test_locked(self):
+        test = self.calibration_test
+        if test is None:
+            return
+        self.calibration_test = None
+        test.stop.set()
+        if test.owns_keyboard:
+            try:
+                test.keyboard.end_direct()
+            except OSError:
+                pass
+            finally:
+                test.keyboard.close()
+        if test.keyboard is self.kb:
+            self.last_sent_buf = None
+        self.custom_wake.set()
+
+    def _write_calibration_test_locked(self, test):
+        keyboard = test.keyboard
+        spectrum = ((139, 0, 255), (168, 85, 247), (0, 68, 255), (0, 229, 255),
+                    (0, 255, 68), (255, 208, 0), (255, 85, 0), (255, 0, 153))
+        if test.model == "lenovo_loq":
+            colors = [test.color] * 4 if test.color is not None else [spectrum[i] for i in (0, 2, 3, 7)]
+            keyboard.send_zones(self._scale_zones(colors, test.brightness))
+            return
+
+        colors = (test.color,) if test.color is not None else spectrum
+        colors = [calibrate_zone_rgb(*rgb, self.external_calibration) for rgb in colors]
+        colors = self._scale_zones(colors, test.brightness)
+        if test.model == "trimode_75":
+            keyboard.send_matrix_rgb({
+                KEY_ID_TO_SWARM_MATRIX[kid]: colors[min(len(colors) - 1, col * len(colors) // 16)]
+                for kid, (_, col) in SWARM_KEY_GRID.items()
+            })
+            return
+
+        pixels = bytes(
+            channel for led in range(EVISION_BUF_LEDS)
+            for channel in colors[min(len(colors) - 1, LED_TO_COL_ROW.get(led, (0, 0))[0] * len(colors) // 21)]
+        )
+        for offset in range(0, len(pixels), 56):
+            if not self._fast_hid_chunk(keyboard, 0x12, offset, pixels[offset:offset + 56]):
+                raise OSError("EVision calibration test missed a HID acknowledgement.")
+            time.sleep(0.002)
+
+    def _maintain_calibration_test(self, test):
+        while not test.stop.wait(0.18):
+            with self.usb_lock:
+                if self.calibration_test is not test:
+                    return
+                if time.monotonic() >= test.expires:
+                    self._clear_calibration_test_locked()
+                    return
+                try:
+                    self._write_calibration_test_locked(test)
+                except OSError as error:
+                    self.last_error = str(error)
+                    self._clear_calibration_test_locked()
+                    return
+
+    def start_calibration_test(self, target, preferred, color, brightness):
+        if target not in ("loq", "external"):
+            raise ValueError("Unknown calibration target.")
+        if color != "spectrum" and (not isinstance(color, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", color)):
+            raise ValueError("Expected a six-digit RGB color or spectrum.")
+        preferred = "lenovo_loq" if target == "loq" else preferred
+        if target == "external" and preferred not in ("auto", "evision_98", "trimode_75"):
+            raise ValueError("Choose an external keyboard for this test.")
+
+        with self.lock, self.usb_lock:
+            picked = pick_active_device(preferred, force=True)
+            if picked is None or (target == "external" and picked[0] == "lenovo_loq"):
+                raise OSError("The selected calibration keyboard is unavailable.")
+            model = picked[0]
+            if model == "lenovo_loq" and self._get_laptop_capability()["effectiveCapability"] != "rgb":
+                raise OSError("Lenovo color calibration requires a four-zone RGB keyboard.")
+            rgb = None if color == "spectrum" else hex_to_rgb(color)
+            level = _clamp_int(brightness, 0, 100, 100)
+            test = self.calibration_test
+            if test is not None and test.model == model:
+                test.color, test.brightness, test.expires = rgb, level, time.monotonic() + 8.0
+            else:
+                self._clear_calibration_test_locked()
+                keyboard = self.kb if model == self.device_model else None
+                if model == "lenovo_loq" and keyboard is None:
+                    keyboard = self.loq_kb
+                owns_keyboard = keyboard is None
+                if owns_keyboard:
+                    if model == "lenovo_loq":
+                        keyboard = LenovoLOQKeyboard(calibration=self.loq_calibration)
+                    elif model == "trimode_75":
+                        keyboard = TriMode75Keyboard()
+                    else:
+                        if is_vendor_rgb_driver_running(model):
+                            raise OSError("Close the EVision vendor utility before testing.")
+                        keyboard = Evision98Keyboard()
+                    try:
+                        keyboard.connect()
+                    except (OSError, RuntimeError) as error:
+                        keyboard.close()
+                        raise OSError(str(error)) from error
+                test = CalibrationTest(model, keyboard, owns_keyboard, rgb, level, time.monotonic() + 8.0)
+                self.calibration_test = test
+                threading.Thread(target=self._maintain_calibration_test, args=(test,), daemon=True).start()
+            try:
+                self._write_calibration_test_locked(test)
+            except OSError:
+                self._clear_calibration_test_locked()
+                raise
 
     def _maybe_attach_loq_mirror(self):
         if self.preferred_device != "all" or self.loq_kb is not None or self._is_loq():
@@ -986,6 +1143,8 @@ class AuraSyncBridgeController:
             return
         with self.usb_lock:
             if self.preferred_device == "all" and self.loq_kb is None and not self._is_loq():
+                if self.calibration_test and self.calibration_test.model == "lenovo_loq":
+                    return
                 try:
                     lkb = self._build_loq_kb(cap_info)
                     lkb.connect()
@@ -1869,6 +2028,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 preferred_device = data.get("deviceModel")
                 CONTROLLER.set_custom_keys(keys, brightness=brightness, preferred_device=preferred_device)
                 self._send_json(200, {"ok": True, **CONTROLLER.get_status()}, origin)
+            elif self.path == "/api/calibration-test":
+                CONTROLLER.start_calibration_test(
+                    data.get("target"), data.get("deviceModel", "auto"),
+                    data.get("color"), data.get("brightness"),
+                )
+                self._send_json(200, {"ok": True}, origin)
             elif self.path == "/api/loq-calibration":
                 cal_res = CONTROLLER.set_loq_calibration(data)
                 self._send_json(200, {"ok": True, **cal_res}, origin)
@@ -1885,6 +2050,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 self._send_json(404, {"error": "Not found"}, origin)
         except ValueError as ve:
             self._send_json(400, {"error": str(ve)}, origin)
+        except OSError as error:
+            if self.path in ("/api/loq-calibration", "/api/external-calibration"):
+                self._send_json(500, {"error": "Could not write the calibration profile."}, origin)
+            else:
+                self._send_json(503, {"error": str(error)}, origin)
 
 
 def main():

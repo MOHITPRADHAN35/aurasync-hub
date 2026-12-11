@@ -41,6 +41,7 @@ import {
   getBridgeLayout,
   getBridgePreview,
   getBridgeStatus,
+  isValidLocalBridgeUrl,
   requestLocalBridgeStart,
   resetKeyboardBridge,
   sendCustomKeysToBridge,
@@ -93,6 +94,8 @@ export interface DiagnosticLogEntry {
 const PROFILES_STORAGE_KEY = "aurasync_profiles_v1";
 const CUSTOM_LAYOUT_STORAGE_KEY = "aurasync_custom_layout_v1";
 const SETTINGS_STORAGE_KEY = "aurasync_settings_v1";
+const ACTIVE_PROFILE_STORAGE_KEY = "aurasync_active_profile";
+const BRIDGE_URL_STORAGE_KEY = "aurasync_bridge_url";
 
 const DEFAULT_SETTINGS: StudioSettings = {
   reducedMotion: false,
@@ -261,22 +264,46 @@ export function useKeyboardController() {
   );
 
   const [selectedDevice, setSelectedDevice] = useState<DevicePreference>("auto");
-  const hydratedDeviceRef = useRef(false);
+  const [preferencesLoaded, setPreferencesLoaded] = useState(false);
 
   useEffect(() => {
-    hydratedDeviceRef.current = true;
-    if (typeof window === "undefined") return;
-    const saved = window.localStorage.getItem("aurasync_device");
-    if (saved && (saved === "all" || saved === "auto" || saved in KEYBOARD_PROFILES)) {
-      setSelectedDevice(saved as DevicePreference);
+    if (preferencesLoaded) return;
+    try {
+      const storage = window.localStorage;
+      const device = storage.getItem("aurasync_device");
+      if (device && (device === "all" || device === "auto" || device in KEYBOARD_PROFILES)) {
+        setSelectedDevice(device as DevicePreference);
+      }
+      const savedUrl = storage.getItem(BRIDGE_URL_STORAGE_KEY);
+      if (savedUrl && isValidLocalBridgeUrl(savedUrl)) setBridgeUrl(savedUrl);
+      const name = storage.getItem(ACTIVE_PROFILE_STORAGE_KEY);
+      if (name && Object.hasOwn(profiles, name)) {
+        const profile = profiles[name];
+        if (profile) {
+          setActiveProfile(name);
+          if (!new URLSearchParams(window.location.search).has("view")) setMode(profile.mode);
+          setBrightness(profile.brightness);
+          if (typeof profile.saturation === "number") setSaturation(profile.saturation);
+          setCustomMap({ ...profile.customMap });
+        }
+      }
+    } catch {
+      // The studio can still run when browser storage is unavailable.
     }
-  }, []);
+    setPreferencesLoaded(true);
+  }, [preferencesLoaded, profiles]);
 
   useEffect(() => {
-    if (typeof window !== "undefined" && hydratedDeviceRef.current) {
-      window.localStorage.setItem("aurasync_device", selectedDevice);
+    if (!preferencesLoaded) return;
+    try {
+      const storage = window.localStorage;
+      storage.setItem("aurasync_device", selectedDevice);
+      storage.setItem(ACTIVE_PROFILE_STORAGE_KEY, activeProfile);
+      if (isValidLocalBridgeUrl(bridgeUrl)) storage.setItem(BRIDGE_URL_STORAGE_KEY, bridgeUrl);
+    } catch {
+      // Settings remain usable for the current session.
     }
-  }, [selectedDevice]);
+  }, [activeProfile, bridgeUrl, preferencesLoaded, selectedDevice]);
 
   useEffect(() => {
     if (typeof window !== "undefined") {
@@ -354,10 +381,18 @@ export function useKeyboardController() {
   }, [activeKeys]);
 
   const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingWrites = useRef(new Set<Promise<void>>());
+  const resetting = useRef(false);
   const skipNextAutoSyncRef = useRef(false);
   const lastPushedSignatureRef = useRef<string>("");
   const modeRef = useRef<StudioMode>(mode);
   modeRef.current = mode;
+
+  useEffect(() => {
+    return () => {
+      if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
+    };
+  }, []);
 
   const refreshBridgeStatus = useCallback(async () => {
     const [status, hidDevs, usbDevs] = await Promise.all([
@@ -443,7 +478,12 @@ export function useKeyboardController() {
   useEffect(() => {
     if (paused) return;
 
-    if (mode === "custom") {
+    const previewLoqOutput =
+      liveSync && mode === "custom" && keyboardModel === "lenovo_loq" &&
+      bridgeStatus.reachable && bridgeStatus.connected && bridgeStatus.deviceModel === "lenovo_loq" &&
+      (settings.preferredAdapter !== "webhid" || !webHidRef.current);
+
+    if (mode === "custom" && !previewLoqOutput) {
       const scaled: Record<number, string> = {};
       const isWhiteOnly =
         keyboardModel === "lenovo_loq" && bridgeStatus.laptopCapability === "white-backlit";
@@ -584,6 +624,8 @@ export function useKeyboardController() {
     bridgeStatus.reachable,
     bridgeStatus.connected,
     bridgeStatus.laptopCapability,
+    bridgeStatus.deviceModel,
+    settings.preferredAdapter,
     bridgeUrl,
     keyboardModel,
     activeKeys,
@@ -593,6 +635,7 @@ export function useKeyboardController() {
   // Coalesced hardware bridge / WebHID push (strictly never reports success without confirmation!)
   const pushToHardware = useCallback(
     async (immediate = false) => {
+      if (resetting.current) return;
       if (!liveSync && !immediate) {
         setSyncMessage("Simulation mode (Click Apply to Hardware)");
         return;
@@ -728,11 +771,22 @@ export function useKeyboardController() {
         }
       };
 
+      const send = async () => {
+        if (resetting.current) return;
+        const writes = pendingWrites.current;
+        const write = runPush();
+        writes.add(write);
+        try {
+          await write;
+        } finally {
+          writes.delete(write);
+        }
+      };
       if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
       if (immediate) {
-        await runPush();
+        await send();
       } else {
-        syncTimerRef.current = setTimeout(() => void runPush(), settings.batchDebounceMs);
+        syncTimerRef.current = setTimeout(() => void send(), settings.batchDebounceMs);
       }
     },
     [
@@ -810,6 +864,7 @@ export function useKeyboardController() {
 
   const toggleLiveSync = useCallback(
     (next: boolean) => {
+      if (resetting.current) return;
       if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
       lastPushedSignatureRef.current = "";
       if (!next) {
@@ -835,116 +890,6 @@ export function useKeyboardController() {
       setSelectedKeyIds(new Set(activeKeys.filter((k) => getKeyZoneIndex(k) === zoneIndex).map((k) => k.id)));
     },
     [activeKeys]
-  );
-
-  const pushCustomTestFrame = useCallback(
-    async (
-      buildBatch: (keys: ReturnType<typeof getKeysForModel>, targetModel: KeyboardModel) => Record<number, string>,
-      label: string,
-      targetDevice?: DevicePreference
-    ) => {
-      const targetPref = targetDevice ?? selectedDevice;
-      const targetModel: KeyboardModel =
-        targetPref !== "auto" && targetPref !== "all"
-          ? targetPref
-          : bridgeStatus.reachable && bridgeStatus.connected && bridgeStatus.deviceModel
-            ? bridgeStatus.deviceModel
-            : targetPref === "all"
-              ? "trimode_75"
-              : "evision_98";
-      const targetKeys = getKeysForModel(targetModel, customLayoutKeys);
-      const batch = buildBatch(targetKeys, targetModel);
-
-      skipNextAutoSyncRef.current = true;
-      setMode("custom");
-      setPaused(false);
-      if (targetDevice) setSelectedDevice(targetDevice);
-      setCustomMap((prev) => ({ ...prev, ...batch }));
-      setLiveSync(true);
-      lastPushedSignatureRef.current = "";
-      setSending(true);
-      try {
-        const res = await sendCustomKeysToBridge(bridgeUrl, batch, brightness, targetPref);
-        if (res.ok && res.hardwareConfirmed) {
-          setSyncMessage(`Hardware Confirmed (${label})`);
-          pushLog("ack", "Bridge", `Sent ${label} test frame to ${targetPref}`);
-        } else if (res.ok) {
-          setSyncMessage(`Bridge Accepted (${res.error ?? "pending ACK"})`);
-        } else {
-          setSyncMessage(`Unconfirmed / Offline (${res.error})`);
-        }
-        await refreshBridgeStatus();
-        return res;
-      } finally {
-        setSending(false);
-      }
-    },
-    [
-      selectedDevice,
-      bridgeStatus.reachable,
-      bridgeStatus.connected,
-      bridgeStatus.deviceModel,
-      customLayoutKeys,
-      bridgeUrl,
-      brightness,
-      pushLog,
-      refreshBridgeStatus,
-    ]
-  );
-
-  const testHardwareColor = useCallback(
-    async (hex: string, targetDevice?: DevicePreference) => {
-      const upper = hex.toUpperCase();
-      return pushCustomTestFrame(
-        (keys) => {
-          const batch: Record<number, string> = {};
-          for (const k of keys) batch[k.id] = upper;
-          return batch;
-        },
-        upper,
-        targetDevice
-      );
-    },
-    [pushCustomTestFrame]
-  );
-
-  const testHardwareSpectrum = useCallback(
-    async (targetDevice?: DevicePreference) => {
-      const spectrumBands = [
-        "#8B00FF", // Purple
-        "#A855F7", // Violet
-        "#0044FF", // Blue
-        "#00E5FF", // Cyan
-        "#00FF44", // Green
-        "#FFD000", // Yellow
-        "#FF5500", // Orange
-        "#FF0099", // Magenta
-      ];
-      const loqZones = ["#8B00FF", "#0044FF", "#00E5FF", "#FF0099"];
-      return pushCustomTestFrame(
-        (keys, model) => {
-          const batch: Record<number, string> = {};
-          if (model === "lenovo_loq") {
-            for (const k of keys) {
-              batch[k.id] = loqZones[getKeyZoneIndex(k)] ?? "#8B00FF";
-            }
-            return batch;
-          }
-          const maxCol = Math.max(1, ...keys.map((k) => k.col));
-          for (const k of keys) {
-            const idx = Math.min(
-              spectrumBands.length - 1,
-              Math.floor((k.col / (maxCol + 0.001)) * spectrumBands.length)
-            );
-            batch[k.id] = spectrumBands[idx] ?? "#8B00FF";
-          }
-          return batch;
-        },
-        "All Colors Spectrum",
-        targetDevice
-      );
-    },
-    [pushCustomTestFrame]
   );
 
   const paintKey = useCallback(
@@ -1148,16 +1093,28 @@ export function useKeyboardController() {
   );
 
   const resetHardware = useCallback(async () => {
+    if (resetting.current) return;
+    resetting.current = true;
+    if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
+    lastPushedSignatureRef.current = "";
+    setLiveSync(false);
     setPaused(false);
     setCustomMap(createDefaultChannelMap("#0F172A"));
-    if (liveSync && bridgeStatus.reachable) {
-      const res = await resetKeyboardBridge(bridgeUrl);
-      setSyncMessage(res.ok ? "Keyboard Reset to Hardware Default" : `Reset failed: ${res.error}`);
-      pushLog(res.ok ? "ack" : "error", "Bridge", res.ok ? "Reset hardware completed" : `Reset error: ${res.error}`);
-    } else {
-      setSyncMessage("Local state reset");
+    try {
+      await Promise.allSettled(pendingWrites.current);
+      if (bridgeStatus.reachable) {
+        const result = await resetKeyboardBridge(bridgeUrl);
+        setSyncMessage(result.ok ? "Keyboard Reset to Hardware Default" : "Reset failed: " + result.error);
+        pushLog(result.ok ? "ack" : "error", "Bridge",
+          result.ok ? "Reset hardware completed" : "Reset error: " + result.error);
+        await refreshBridgeStatus();
+      } else {
+        setSyncMessage("Local state reset");
+      }
+    } finally {
+      resetting.current = false;
     }
-  }, [liveSync, bridgeStatus.reachable, bridgeUrl, pushLog]);
+  }, [bridgeStatus.reachable, bridgeUrl, pushLog, refreshBridgeStatus]);
 
   const startOrReconnectBridge = useCallback(async (): Promise<{ ok: boolean; message: string }> => {
     setStartingBridge(true);
@@ -1583,8 +1540,6 @@ export function useKeyboardController() {
     setMapping,
     pushToHardware,
     apply: () => pushToHardware(true),
-    testHardwareColor,
-    testHardwareSpectrum,
     resetHardware,
     reset: resetHardware,
     startOrReconnectBridge,

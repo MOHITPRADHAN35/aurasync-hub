@@ -1,7 +1,11 @@
 import os
 import sys
+import tempfile
+import threading
 import types
 import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BRIDGE_DIR = os.path.join(REPO_ROOT, "bridge")
@@ -34,6 +38,8 @@ if "soundcard" not in sys.modules:
 
 from lenovo_loq_rgb import (  # noqa: E402
     CALIBRATION_PRESETS,
+    LenovoLOQKeyboard,
+    save_calibration,
     calibrate_zone_rgb,
     sanitize_calibration,
 )
@@ -69,18 +75,89 @@ class TestColorCalibration(unittest.TestCase):
 class TestBridgeCalibrationMerge(unittest.TestCase):
     def test_partial_loq_updates_preserve_existing_fields(self):
         ctrl = aurasync_bridge_server.AuraSyncBridgeController()
-        orig_cal = dict(ctrl.loq_calibration)
-        try:
-            ctrl.set_loq_calibration({"preset": "cool"})
-            after_gamma = ctrl.set_loq_calibration({"gamma": 0.8})["calibration"]
-            self.assertEqual(after_gamma["gamma"], 0.8)
-            self.assertEqual(after_gamma["rGain"], CALIBRATION_PRESETS["cool"]["rGain"])
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "calibration.json"
+            with patch.object(aurasync_bridge_server, "save_calibration", lambda cfg: save_calibration(cfg, path=path)):
+                ctrl.set_loq_calibration({"preset": "cool"})
+                after_gamma = ctrl.set_loq_calibration({"gamma": 0.8})["calibration"]
+                self.assertEqual(after_gamma["gamma"], 0.8)
+                self.assertEqual(after_gamma["rGain"], CALIBRATION_PRESETS["cool"]["rGain"])
+                after_wheel = ctrl.set_loq_calibration({"rGain": 0.65, "gGain": 0.8})["calibration"]
+                self.assertEqual(after_wheel["gamma"], 0.8)
 
-            after_wheel = ctrl.set_loq_calibration({"rGain": 0.65, "gGain": 0.8, "bGain": 1.0})["calibration"]
-            self.assertEqual(after_wheel["gamma"], 0.8)
-            self.assertEqual(after_wheel["rGain"], 0.65)
+    def test_failed_replace_preserves_the_last_saved_profile(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "calibration.json"
+            save_calibration({"preset": "raw"}, path=path)
+            original = path.read_bytes()
+            with patch("lenovo_loq_rgb.os.replace", side_effect=PermissionError("read only")):
+                with self.assertRaises(PermissionError):
+                    save_calibration({"preset": "warm"}, path=path)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(list(Path(temporary).iterdir()), [path])
+
+    def test_live_preview_and_counters_match_the_hid_report(self):
+        ctrl = aurasync_bridge_server.AuraSyncBridgeController()
+        keyboard = LenovoLOQKeyboard(calibration=CALIBRATION_PRESETS["balanced"])
+        keyboard.dev = Mock()
+        keyboard.dev.send_feature_report.side_effect = len
+        ctrl.kb = keyboard
+        stop = threading.Event()
+        white = [(255, 255, 255)] * 4
+        ctrl._send_loq_scaled(keyboard, white, 100, 0, stop)
+        ctrl._send_loq_scaled(keyboard, white, 100, 0, stop)
+        packet = keyboard.dev.send_feature_report.call_args.args[0]
+        self.assertEqual(packet[5:17], bytes((235, 224, 255)) * 4)
+        self.assertEqual(set(ctrl.last_preview.values()), {"#EBE0FF"})
+        self.assertEqual(ctrl.write_success_count, 1)
+        keyboard.dev.send_feature_report.side_effect = None
+        keyboard.dev.send_feature_report.return_value = -1
+        with self.assertRaises(OSError):
+            ctrl._send_loq_scaled(keyboard, [(255, 0, 0)] * 4, 100, 0, stop)
+        self.assertEqual(ctrl.write_success_count, 1)
+        self.assertEqual(ctrl.write_error_count, 1)
+        self.assertFalse(ctrl.hardware_confirmed)
+
+    def test_calibration_test_overlays_only_the_laptop_in_dual_sync(self):
+        b = aurasync_bridge_server
+        ctrl = b.AuraSyncBridgeController()
+        external = Mock()
+        ctrl.kb = external
+        ctrl.device_model = "trimode_75"
+        ctrl.preferred_device = "all"
+        ctrl.mode = "custom"
+        ctrl.custom_keys = {0: (0, 255, 0)}
+        laptop = LenovoLOQKeyboard(calibration=CALIBRATION_PRESETS["raw"])
+        laptop.dev = Mock()
+        laptop.dev.send_feature_report.side_effect = len
+        ctrl.loq_kb = laptop
+        attached = {"hive98": False, "swarm": ("wired", 0x258A, 0x010C), "loq": (0x048D, 0xC993, b"path")}
+        with (
+            patch.object(b, "detect_attached_devices", return_value=attached),
+            patch.object(ctrl, "_get_laptop_capability", return_value={"effectiveCapability": "rgb"}),
+            patch.object(b.threading, "Thread"),
+        ):
+            ctrl.start_calibration_test("loq", "all", "spectrum", 100)
+        try:
+            packet = laptop.dev.send_feature_report.call_args.args[0]
+            self.assertEqual(len({packet[i:i+3] for i in range(5, 17, 3)}), 4)
+            external.send_matrix_rgb.assert_not_called()
+            self.assertEqual(ctrl.custom_keys, {0: (0, 255, 0)})
+            self.assertEqual((ctrl.mode, ctrl.preferred_device), ("custom", "all"))
+            ctrl._send_loq_scaled(laptop, [(0, 255, 0)] * 4, 100, 0, threading.Event(), update_preview=False)
+            laptop.dev.send_feature_report.assert_called_once()
         finally:
-            ctrl.set_loq_calibration(orig_cal)
+            with ctrl.usb_lock:
+                ctrl._clear_calibration_test_locked()
+        ctrl._send_loq_scaled(laptop, [(0, 255, 0)] * 4, 100, 0, threading.Event(), update_preview=False)
+        self.assertEqual(laptop.dev.send_feature_report.call_count, 2)
+
+    def test_explicit_unavailable_target_does_not_fall_back(self):
+        b = aurasync_bridge_server
+        attached = {"hive98": False, "swarm": ("wired", 0x258A, 0x010C), "loq": None}
+        with patch.object(b, "detect_attached_devices", return_value=attached):
+            self.assertIsNone(b.pick_active_device("lenovo_loq"))
+            self.assertEqual(b.pick_active_device("all")[0], "trimode_75")
 
 
 class TestBluetoothSwarmSupport(unittest.TestCase):
