@@ -37,26 +37,28 @@ You’ll need **Windows 10 or 11**, [Python 3.10+](https://www.python.org/downlo
 
 1. Clone the repository or choose **Code → Download ZIP** on GitHub and extract it.
 2. Run [`Setup_AuraSync_Hub.bat`](Setup_AuraSync_Hub.bat) once to install the Python and Node.js dependencies.
-3. Double-click [`Launch_AuraSync_Hub.vbs`](Launch_AuraSync_Hub.vbs). The launcher starts the local bridge and opens AuraSync at `http://127.0.0.1:5179`.
+3. Double-click [`Launch_AuraSync_Hub.vbs`](Launch_AuraSync_Hub.vbs). It opens AuraSync at `http://127.0.0.1:5179` once the bridge and web app are ready. If Windows blocks the launcher script, use the terminal steps below.
 4. Choose a **Target keyboard**. KeyBloom starts with **Rainbow** and live sync enabled. Pick another entry under **Lighting effect**, or select **Screen Sync** to mirror your display. Use **Apply to Hardware** to send the selected effect immediately.
 
 ### Run from a terminal
 
+Open PowerShell in the extracted or cloned AuraSync folder.
+
 ```powershell
-git clone https://github.com/MOHITPRADHAN35/aurasync-hub.git
-cd aurasync-hub
 python -m pip install -r requirements.txt
-npm ci
-npm run bridge
+npm.cmd ci
+npm.cmd run bridge
 ```
 
-In a second terminal opened in the same folder, run `npm run dev`. The web app uses port `5179` and the HID bridge listens on `127.0.0.1:8765`.
+In a second terminal opened in the same folder, run `npm.cmd run dev -- --strictPort`, then open [AuraSync](http://127.0.0.1:5179/). The web app uses port `5179` and the HID bridge listens on `127.0.0.1:8765`. Use `npm.cmd` in Windows PowerShell so the commands also work where `npm.ps1` is blocked.
 
 ## Troubleshooting
 
 | What you see | What to check |
 | --- | --- |
 | **Bridge offline** | Open **Controller → Start / Reconnect Bridge**, or run [`Start_AuraSync_Bridge_Silent.vbs`](scripts/Start_AuraSync_Bridge_Silent.vbs). |
+| **The launcher reports an occupied port** | Close the other program using port `5179` or `8765`, then try again. |
+| **The launcher reports a startup error** | Check the log path in the message under `%LOCALAPPDATA%\AuraSync\Logs`, or use the terminal steps above to see the error directly. |
 | **Kreo light controls unavailable over Bluetooth** | Use the paired **2.4 GHz receiver** or connect over **USB-C** and select the matching mode on the keyboard. |
 | **A detected keyboard keeps its onboard effect** | Close other RGB utilities that may be using the same controller. Check **Target keyboard**, then click **Apply to Hardware**. |
 | **The laptop shows white backlight only** | Check **Bridge → Laptop Backlight Capability**. Leave **Auto-Detect** enabled unless your laptop has a supported RGB controller. |
@@ -68,10 +70,10 @@ To stop the local services, run [`scripts/Stop_AuraSync_Hub.ps1`](scripts/Stop_A
 The React and TanStack Start frontend lives in [`src/`](src/). See the [bridge documentation](bridge/README.md) for the Python HID drivers.
 
 ```powershell
-npx tsc --noEmit
-npm test
-npm run test:python
-npm run build
+npx.cmd tsc --noEmit
+npm.cmd test
+npm.cmd run test:python
+npm.cmd run build
 ```
 
 AuraSync Hub is available under the [MIT License](LICENSE). See [Contributing](CONTRIBUTING.md) to get involved.

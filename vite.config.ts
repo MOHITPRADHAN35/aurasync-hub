@@ -40,7 +40,9 @@ function aurasyncBridgeControllerPlugin(): Plugin {
             const timer = setTimeout(() => ctrl.abort(), 500);
             try {
               const r = await fetch("http://127.0.0.1:8765/api/status", { signal: ctrl.signal });
-              return r.ok;
+              if (!r.ok) return false;
+              const status = await r.json();
+              return status?.keybloomProtocol === 1 && Array.isArray(status.availableDevices);
             } finally {
               clearTimeout(timer);
             }
@@ -69,7 +71,7 @@ function aurasyncBridgeControllerPlugin(): Plugin {
         }
 
         const spawnDetached = (cmd: string, args: string[]) =>
-          new Promise<void>((resolve, reject) => {
+          new Promise<ReturnType<typeof spawn>>((resolve, reject) => {
             try {
               const child = spawn(cmd, args, {
                 cwd: bridgeDir,
@@ -81,22 +83,23 @@ function aurasyncBridgeControllerPlugin(): Plugin {
               child.once("error", reject);
               child.once("spawn", () => {
                 child.unref();
-                resolve();
+                resolve(child);
               });
             } catch (err) {
               reject(err);
             }
           });
 
+        let bridgeProcess: ReturnType<typeof spawn>;
         try {
           if (process.platform === "win32") {
             try {
-              await spawnDetached("pythonw.exe", [scriptPath]);
+              bridgeProcess = await spawnDetached("pythonw.exe", [scriptPath]);
             } catch {
-              await spawnDetached("python.exe", [scriptPath]);
+              bridgeProcess = await spawnDetached("python.exe", [scriptPath]);
             }
           } else {
-            await spawnDetached("python3", [scriptPath]);
+            bridgeProcess = await spawnDetached("python3", [scriptPath]);
           }
         } catch (err) {
           sendJson(500, {
@@ -112,13 +115,18 @@ function aurasyncBridgeControllerPlugin(): Plugin {
             sendJson(200, { ok: true, started: true, hidden: true });
             return;
           }
+          if (bridgeProcess.exitCode !== null || bridgeProcess.signalCode !== null) {
+            sendJson(503, {
+              ok: false,
+              error: "The AuraSync bridge exited during startup. Run npm.cmd run bridge to see the error.",
+            });
+            return;
+          }
         }
 
-        sendJson(202, {
-          ok: true,
-          started: true,
-          pending: true,
-          message: "Bridge process started silently; waiting for socket readiness.",
+        sendJson(503, {
+          ok: false,
+          error: "The AuraSync bridge did not respond. Check port 8765 or run npm.cmd run bridge for details.",
         });
       },
     );
