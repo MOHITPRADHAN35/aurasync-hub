@@ -1,124 +1,77 @@
 <p align="center">
-  <img src="public/aurasync-logo.png" alt="AuraSync Hub" width="280" />
+  <img src="public/aurasync-logo.png" alt="AuraSync Hub" width="260" />
 </p>
 
 # AuraSync Hub
 
-> Universal per-key RGB & laptop backlight studio — real-time screen ambilight, KeyBloom HSV bloom, audio spectrum visualizer, LED text banner, per-key painter, dual-sync, and hue-preserving RGB color calibration.
+**Your screen changes. Your keys change with it.**
 
-![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20%7C%20WebHID-0ea5e9)
-![Frontend](https://img.shields.io/badge/frontend-React%2019%20%2B%20TanStack%20Start-6366f1)
-![Bridge](https://img.shields.io/badge/bridge-Python%203.10%2B%20HID-22c55e)
-![License](https://img.shields.io/badge/license-MIT-slate)
+AuraSync Hub is an open-source RGB keyboard studio for Windows. Mirror your screen across the keys, turn audio into lighting, or choose from 28 KeyBloom effects. Control a laptop and an external keyboard together or independently from one web interface.
 
----
+[Get started](#quick-start) · [Check hardware support](#supported-hardware) · [Troubleshoot](#troubleshooting)
 
-## Features
+## Why AuraSync?
 
-- **5 Live Lighting Engines**
-  - **KeyBloom Sync** adds 28 effects alongside HSV screen mirroring, including Raindrops, Retro Snake, Neon Stream, and Reaction. Choose a preset in **KeyBloom → Lighting effect**, then select **Apply to Hardware**. Choose **Sync all**, **Laptop only**, or **External only** under **Target keyboard**. AuraSync identifies supported keyboards and shows the detected layout and lighting capability. **External only** waits for an external keyboard and leaves the laptop alone. Each device gets per-key, four-zone, or brightness-only output according to its driver. Reactive presets respond to keys pressed while AuraSync has focus and to clicks on the keyboard preview.
-  - **Screen Ambilight:** Low-overhead spatial monitor mirroring + system audio beat brightness pump.
-  - **Audio Visualizer:** Real-time FFT beat bars, center V-beat, and pulse-all effects across custom palettes.
-  - **Text Banner:** Giant per-letter & scrolling LED ticker across key matrices.
-  - **Custom Per-Key Painter:** Interactive drag-to-paint, multi-key selection, copy/paste, gradient fill, 4-zone laptop quick-select (`Z1–Z4`), presets, and JSON import/export.
-- **Built-in Web Controller (No CMD Window Required)**
-  - Start/reconnect the local HID bridge silently via `pythonw.exe` directly from the browser (**Controller** button in header), view live `connected` / `workerAlive` / `writeSuccessCount` / `writeErrorCount` telemetry, inspect live logs, pause/resume sync, apply frames, or reset hardware (`POST /api/reset`).
-- **Hue-Preserving Color & White-Balance Calibration**
-  - Separate calibration profiles (`bridge/loq_calibration.json` & `bridge/external_calibration.json`), interactive color wheel + per-channel `R/G/B` diode gain sliders, **Deep Purple & Blue** preset, and live hardware test swatches (**White**, **Purple**, **Blue**, **Cyan**, **Green**, **Yellow**, **Orange**, **Red**, **Magenta**, and **All Colors Spectrum**).
-- **Multi-Keyboard & Laptop Backlight Auto-Detection**
-  - Supports **Dual Sync (`Sync All Connected Keyboards`)** between an external USB/2.4G mechanical keyboard and your laptop keyboard simultaneously.
-  - Automatically detects whether a laptop has **4-Zone RGB** or **White Backlit Only** (with manual override in Bridge Settings).
-- **Obsidian True Black & Classic Retro Beige Themes**
-  - Instant day/night switching with 3D sculpted keycaps and live LED preview synchronization.
+AuraSync talks directly to supported keyboard controllers through its own local HID bridge. It runs independently of OpenRGB, so if your keyboard is missing from OpenRGB’s device list, check the table below for AuraSync support. Hardware control depends on the keyboard’s controller and connection mode.
 
----
+- **Real-time screen sync** maps colors from your display across the keyboard. Screen Ambilight also supports an audio-driven brightness response.
+- **28 KeyBloom effects** include Rainbow, Raindrops, Retro Snake, Neon Stream, and Reactive Ripple. Reactive effects use key input while AuraSync has focus and clicks on the keyboard preview.
+- **Automatic detection** identifies supported hardware and adapts output to per-key RGB, four-zone RGB, or brightness-only backlighting. Choose **Sync all**, **Laptop only**, or **External only**.
+- **Lighting tools** include an audio visualizer, scrolling LED text, a per-key painter with JSON import and export, and separate color calibration for supported laptop and external RGB hardware.
 
-## Supported Hardware & Layouts
+## Supported hardware
 
-| Hardware / Profile | VID : PID | Transport | Support |
-| --- | --- | --- | --- |
-| 98% EVision RGB (`evision_98`) | `0x320F:0x5055` | USB HID (EVision V2) | Per-key 106ch RGB + WebHID + Bridge |
-| 75% Kreo Swarm (`trimode_75`) | `258A:010C` / `3554:FA09` / `3554:FA07` | USB-C / 2.4 GHz / Bluetooth | Per-key lighting over USB-C or an active 2.4 GHz link. Bluetooth supports detection only in AuraSync. |
-| Lenovo Legion Spectrum | 0x048D:0xC197 | Internal HID (ITE 8258) | Per-key KeyBloom effects using the firmware-reported matrix. [Spectrum protocol reference](https://github.com/BartoszCichecki/LenovoLegionToolkit/blob/master/LenovoLegionToolkit.Lib/Native.cs) |
-| Lenovo LOQ / Legion 4-Zone (`lenovo_loq`) | `0x048D:0xC993` | Internal HID (ITE 8295) | 4-Zone RGB + White-Backlit fallback |
-| White-Backlit Laptops | ACPI / EnergyDrv | Internal | Auto-detected luminance mapping |
-| Universal Form Factors | WebHID / JSON | Configurable | `60%`, `65%`, `80% TKL`, `96%`, `100%`, `Split`, `Custom` |
+| Device | Connection | AuraSync control |
+| --- | --- | --- |
+| **Kreo Swarm 75%** | USB-C or its paired 2.4 GHz receiver | Per-key RGB using the 80-key layout. Bluetooth is detected for device identification. Use USB-C or 2.4 GHz for lighting. |
+| **98% EVision RGB** | USB HID (`320F:5055`) | Per-key RGB with 106 mapped channels. |
+| **Lenovo LOQ / Legion with ITE 8295** | Internal HID (`048D:C993`) | Four-zone RGB on models with that controller. |
+| **Lenovo Legion Spectrum with ITE 8258** | Internal HID (`048D:C197`) | Per-key KeyBloom effects using the firmware-reported matrix. See the [Spectrum protocol reference](https://github.com/BartoszCichecki/LenovoLegionToolkit/blob/master/LenovoLegionToolkit.Lib/Native.cs). |
+| **Supported Lenovo white-backlit laptops** | Internal ACPI / EnergyDrv | Brightness-only output. |
 
----
+Match the controller as well as the model name. Keyboard layouts such as 60%, 65%, TKL, full-size, and custom JSON are available in the studio. Hardware output requires a supported HID protocol.
 
-## Quick Start (For Friends & New Installs)
+## Quick start
 
-### Prerequisites
-- **Windows 10 / 11** (for native screen capture, audio loopback FFT, and ITE/USB HID bridge)
-- **Python 3.10+** ([python.org](https://www.python.org/downloads/) — check *"Add Python to PATH"*)
-- **Node.js 22+ LTS** ([nodejs.org](https://nodejs.org/))
+You’ll need **Windows 10 or 11**, [Python 3.10+](https://www.python.org/downloads/) with Python on your PATH, and [Node.js 22.12+](https://nodejs.org/).
 
-### 1. Download / Clone
-```bash
+1. Clone the repository or choose **Code → Download ZIP** on GitHub and extract it.
+2. Run [`Setup_AuraSync_Hub.bat`](Setup_AuraSync_Hub.bat) once to install the Python and Node.js dependencies.
+3. Double-click [`Launch_AuraSync_Hub.vbs`](Launch_AuraSync_Hub.vbs). The launcher starts the local bridge and opens AuraSync at `http://127.0.0.1:5179`.
+4. Choose a **Target keyboard**. KeyBloom starts with **Rainbow** and live sync enabled. Pick another entry under **Lighting effect**, or select **Screen Sync** to mirror your display. Use **Apply to Hardware** to send the selected effect immediately.
+
+### Run from a terminal
+
+```powershell
 git clone https://github.com/MOHITPRADHAN35/aurasync-hub.git
 cd aurasync-hub
-```
-*(Or click **Code → Download ZIP** on GitHub and extract anywhere.)*
-
-### 2. One-Click Setup (First Time Only)
-Double-click **`Setup_AuraSync_Hub.bat`** (or run manually):
-```bash
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
 npm ci
+npm run bridge
 ```
 
-### 3. Launch Silently (No CMD Window)
-Double-click **`Launch_AuraSync_Hub.vbs`** in the repository root.
-- Starts `bridge/aurasync_bridge_server.py` invisibly (`pythonw.exe` on `http://127.0.0.1:8765`)
-- Starts the AuraSync Hub UI (`http://127.0.0.1:5179`)
-- Opens AuraSync Hub in your browser
-
-To launch manually in a terminal instead:
-```bash
-npm run bridge   # terminal 1: starts http://127.0.0.1:8765
-npm run dev      # terminal 2: starts http://127.0.0.1:5179
-```
-
----
-
-## Repository Structure
-
-```text
-aurasync-hub/
-├── Launch_AuraSync_Hub.vbs        # Zero-CMD silent launcher (starts bridge + UI + browser)
-├── Setup_AuraSync_Hub.bat         # First-time installer for Python & Node dependencies
-├── requirements.txt               # Python dependencies (hidapi, numpy, SoundCard)
-├── package.json                   # Frontend & test scripts
-├── bridge/                        # Python HID bridge server & hardware drivers
-│   ├── aurasync_bridge_server.py  # HTTP loopback server (127.0.0.1:8765) & dual-sync worker
-│   ├── screen_sync.py             # EVision 98 driver, spatial screen capture & audio beat tracker
-│   ├── trimode_matrix.py          # 75% per-key matrix USB/wireless driver
-│   ├── lenovo_loq_rgb.py          # ITE 8295 4-Zone RGB, laptop capability detect & color calibration
-│   ├── keybloom_engine.py         # KeyBloom HSV bloom helpers
-│   ├── audio_visualizer.py        # FFT spectrum bar & pulse engine
-│   └── text_banner.py             # Bitmap banner glyphs
-├── scripts/                       # Portable silent launch & stop helpers
-├── src/                           # React 19 + TanStack Start frontend UI & adapters
-├── tests/                         # Python unittest suite for calibration & bridge safety
-└── .github/workflows/ci.yml       # Automated TypeScript, Vitest, Vite build & Python CI
-```
-
----
-
-## Development & Verification
-
-```bash
-npx tsc --noEmit      # TypeScript strict check
-npm test              # Vitest UI, security, layout & hardware tests
-npm run test:python   # Python calibration & bridge unit tests
-npm run build         # Production client + SSR build
-```
-
----
+In a second terminal opened in the same folder, run `npm run dev`. The web app uses port `5179` and the HID bridge listens on `127.0.0.1:8765`.
 
 ## Troubleshooting
 
-- **Bridge shows `OFFLINE` in the Web UI:** Open **Controller** in the top bar and click **Start / Reconnect Bridge**, or double-click `scripts/Start_AuraSync_Bridge_Silent.vbs`.
-- **Keyboard stays in vendor software mode:** Close conflicting vendor RGB software running in the system tray so AuraSync Hub can claim the vendor HID interface exclusively.
-- **Laptop shows White Backlit instead of 4-Zone RGB:** Open **Bridge → Laptop Backlight Capability** and click **Force RGB** if your laptop exposes an ITE RGB interface, or keep **Auto-Detect** for monochrome backlights.
-- **Stop background services:** Run `powershell -ExecutionPolicy Bypass -File scripts/Stop_AuraSync_Hub.ps1`.
+| What you see | What to check |
+| --- | --- |
+| **Bridge offline** | Open **Controller → Start / Reconnect Bridge**, or run [`Start_AuraSync_Bridge_Silent.vbs`](scripts/Start_AuraSync_Bridge_Silent.vbs). |
+| **Kreo light controls unavailable over Bluetooth** | Use the paired **2.4 GHz receiver** or connect over **USB-C** and select the matching mode on the keyboard. |
+| **A detected keyboard keeps its onboard effect** | Close other RGB utilities that may be using the same controller. Check **Target keyboard**, then click **Apply to Hardware**. |
+| **The laptop shows white backlight only** | Check **Bridge → Laptop Backlight Capability**. Leave **Auto-Detect** enabled unless your laptop has a supported RGB controller. |
+
+To stop the local services, run [`scripts/Stop_AuraSync_Hub.ps1`](scripts/Stop_AuraSync_Hub.ps1).
+
+## Development
+
+The React and TanStack Start frontend lives in [`src/`](src/). See the [bridge documentation](bridge/README.md) for the Python HID drivers.
+
+```powershell
+npx tsc --noEmit
+npm test
+npm run test:python
+npm run build
+```
+
+AuraSync Hub is available under the [MIT License](LICENSE). See [Contributing](CONTRIBUTING.md) to get involved.
