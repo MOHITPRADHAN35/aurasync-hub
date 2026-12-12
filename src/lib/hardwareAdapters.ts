@@ -1,4 +1,5 @@
 import type { KeyDef, KeyboardModel } from "./keyboardLayout";
+import { SWARM_BLUETOOTH_LIGHTING_LIMIT } from "./hardwareBridge";
 
 export type AdapterKind = "native-bridge" | "webhid" | "webusb";
 
@@ -56,10 +57,19 @@ export function matchKnownDevice(
       notes: "Usage Page 0xFF00 wired per-key streaming.",
     };
   }
-  if (vendorId === 0x3554 && (productId === 0xfa09 || productId === 0xfa07)) {
+  if (vendorId === 0x3554 && productId === 0xfa07) {
     return {
       model: "trimode_75",
-      name: `75% Tri-Mode RGB (${productId === 0xfa09 ? "2.4 GHz Dongle" : "Bluetooth"})`,
+      name: "Kreo Swarm 75% (Bluetooth)",
+      protocol: "Bluetooth HID",
+      rgbSupportedOverWebHid: false,
+      notes: SWARM_BLUETOOTH_LIGHTING_LIMIT,
+    };
+  }
+  if (vendorId === 0x3554 && productId === 0xfa09) {
+    return {
+      model: "trimode_75",
+      name: "75% Tri-Mode RGB (2.4 GHz Dongle)",
       protocol: "20B Wireless Packet Report 0x13 (CMD 0x88)",
       rgbSupportedOverWebHid: true,
       notes: "Usage Page 0xFF02 spatial-grouped RF packets.",
@@ -308,12 +318,8 @@ export async function sendLedFrameOverWebHid(
       return { ok: true, confirmed: true, adapter: "webhid", bytesWritten: 384 };
     }
 
-    // 75% Tri-Mode Wireless (2.4G 0x3554:0xFA09 & Bluetooth 0x3554:0xFA07, Report ID 0x13 20B packets)
-    if (
-      rawDevice.vendorId === 0x3554 &&
-      (rawDevice.productId === 0xfa09 || rawDevice.productId === 0xfa07)
-    ) {
-      const isBt = rawDevice.productId === 0xfa07;
+    // 75% Tri-Mode 2.4 GHz receiver (Report ID 0x13)
+    if (rawDevice.vendorId === 0x3554 && rawDevice.productId === 0xfa09) {
       const lit: Array<{ idx: number; r: number; g: number; b: number; x: number }> = [];
       const maxX = Math.max(1, ...keys.map((k) => k.x + k.width));
       for (const k of keys) {
@@ -334,7 +340,7 @@ export async function sendLedFrameOverWebHid(
       }
 
       let groupList = Array.from(groups.values());
-      const budget = isBt ? 88 : 108;
+      const budget = 108;
       const maxGroups = Math.max(1, Math.floor((budget - lit.length) / 4));
       if (groupList.length > maxGroups) {
         // Reduce cleanly to horizontal spatial bands so payload stays inside wireless budget
@@ -379,7 +385,7 @@ export async function sendLedFrameOverWebHid(
       const trimmed = payloadBytes.slice(0, 200);
       const totalPkts = Math.max(1, Math.ceil(trimmed.length / 14));
       let bytesWritten = 0;
-      const gapMs = isBt ? 18 : 6;
+      const gapMs = 10;
       for (let i = 0; i < totalPkts; i++) {
         const chunk = trimmed.slice(i * 14, i * 14 + 14);
         const pkt = new Uint8Array(19); // excluding Report ID 0x13
@@ -399,7 +405,13 @@ export async function sendLedFrameOverWebHid(
           await new Promise((r) => setTimeout(r, gapMs));
         }
       }
-      return { ok: true, confirmed: true, adapter: "webhid", bytesWritten };
+      return {
+        ok: true,
+        confirmed: false,
+        adapter: "webhid",
+        bytesWritten,
+        error: "Use the AuraSync bridge to verify the 2.4 GHz receiver link.",
+      };
     }
 
     return {

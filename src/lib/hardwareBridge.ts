@@ -3,6 +3,7 @@ import {
   type KeyDef,
   type KeyboardModel,
 } from "./keyboardLayout";
+import type { LightingOutput } from "./keyBloomLighting";
 
 export type StudioMode =
   | "keybloom"
@@ -13,12 +14,22 @@ export type StudioMode =
   | "text"
   | "effects"
   | "custom";
-export type DevicePreference = "auto" | KeyboardModel | "all";
+export type LightingTarget = "all" | "lenovo_loq" | "external";
+export type DevicePreference = "auto" | KeyboardModel | LightingTarget;
+export const PHYSICAL_KEYBOARDS = ["trimode_75", "evision_98", "lenovo_loq"] as const;
+export type PhysicalKeyboard = (typeof PHYSICAL_KEYBOARDS)[number];
+
+export function resolveLightingTarget(preference: string): LightingTarget {
+  if (preference === "all" || preference === "lenovo_loq") return preference;
+  return "external";
+}
 export type SwarmTransport = "wired" | "2.4g" | "bluetooth" | "internal" | "internal-white";
 export type LaptopCapability = "rgb" | "white-backlit" | "none" | "unknown";
 export type LaptopCapabilityOverride = "auto" | "rgb" | "white-backlit";
 
 export const DEFAULT_BRIDGE_URL = "http://127.0.0.1:8765";
+export const SWARM_BLUETOOTH_LIGHTING_LIMIT =
+  "Kreo Bluetooth is connected. Switch to USB or 2.4 GHz for lighting.";
 export type BridgeMapping = Record<number, number>;
 
 export interface BridgeStatus {
@@ -29,6 +40,9 @@ export interface BridgeStatus {
   transport?: SwarmTransport | null | undefined;
   battery?: number | null | undefined;
   availableDevices?: KeyboardModel[] | undefined;
+  autoDeviceModel?: PhysicalKeyboard | null | undefined;
+  externalDeviceModel?: Exclude<PhysicalKeyboard, "lenovo_loq"> | null | undefined;
+  deviceTransports?: Partial<Record<PhysicalKeyboard, SwarmTransport>> | undefined;
   preferredDevice?: DevicePreference | undefined;
   activeMode?: string | undefined;
   paused?: boolean | undefined;
@@ -42,12 +56,28 @@ export interface BridgeStatus {
   customKeysCount?: number | undefined;
   conflict?: string | null | undefined;
   laptopCapability?: LaptopCapability | undefined;
+  laptopLighting?: LightingOutput | null | undefined;
+  keybloomPreset?: string | null | undefined;
+  keybloomProtocol?: number | undefined;
+  keybloomRevision?: number | undefined;
+  keybloomAppliedRevision?: number | null | undefined;
   autoLaptopCapability?: LaptopCapability | undefined;
   laptopCapabilityOverride?: LaptopCapabilityOverride | undefined;
   whiteBacklightLevels?: number | undefined;
   laptopBacklightReason?: string | undefined;
   reachable: boolean;
   error?: string | undefined;
+}
+
+function getTargetLightingLimit(status: Partial<BridgeStatus>, target?: DevicePreference) {
+  if (
+    target !== "trimode_75" &&
+    (target !== "external" ||
+      (status.externalDeviceModel && status.externalDeviceModel !== "trimode_75"))
+  ) return undefined;
+  const transport = status.deviceTransports?.trimode_75 ??
+    (status.deviceModel === "trimode_75" ? status.transport : undefined);
+  return transport === "bluetooth" ? SWARM_BLUETOOTH_LIGHTING_LIMIT : undefined;
 }
 
 export interface BridgeLayoutDescriptor {
@@ -114,6 +144,9 @@ export async function getBridgeStatus(baseUrl: string): Promise<BridgeStatus> {
       transport: data.transport ?? null,
       battery: typeof data.battery === "number" ? data.battery : null,
       availableDevices: Array.isArray(data.availableDevices) ? data.availableDevices : [],
+      autoDeviceModel: data.autoDeviceModel,
+      externalDeviceModel: data.externalDeviceModel,
+      deviceTransports: data.deviceTransports,
       preferredDevice: data.preferredDevice ?? "auto",
       activeMode: data.activeMode,
       paused: Boolean(data.paused),
@@ -127,6 +160,11 @@ export async function getBridgeStatus(baseUrl: string): Promise<BridgeStatus> {
       customKeysCount: data.customKeysCount,
       conflict: data.conflict ?? null,
       laptopCapability: data.laptopCapability ?? "unknown",
+      laptopLighting: data.laptopLighting ?? null,
+      keybloomPreset: data.keybloomPreset,
+      keybloomProtocol: data.keybloomProtocol,
+      keybloomRevision: data.keybloomRevision,
+      keybloomAppliedRevision: data.keybloomAppliedRevision,
       autoLaptopCapability: data.autoLaptopCapability ?? "unknown",
       laptopCapabilityOverride: data.laptopCapabilityOverride ?? "auto",
       whiteBacklightLevels: typeof data.whiteBacklightLevels === "number" ? data.whiteBacklightLevels : 0,
@@ -171,11 +209,14 @@ export async function sendModeToBridge(
     brightness: number;
     paused: boolean;
     deviceModel?: DevicePreference;
-  }
-): Promise<{ ok: boolean; hardwareConfirmed?: boolean; error?: string }> {
+  },
+  isCurrent: () => boolean = () => true,
+): Promise<{ ok: boolean; hardwareConfirmed?: boolean; sentOverReceiver?: boolean; error?: string }> {
   if (!isValidLocalBridgeUrl(baseUrl)) {
     return { ok: false, hardwareConfirmed: false, error: "Only 127.0.0.1 / localhost bridge URLs allowed" };
   }
+  const superseded = { ok: false, hardwareConfirmed: false, error: "Another effect replaced this request." };
+  if (!isCurrent()) return superseded;
   try {
     const bridgeMode =
       payload.mode === "effects"
@@ -185,6 +226,19 @@ export async function sendModeToBridge(
           : payload.mode === "text"
             ? "banner"
             : payload.mode;
+    const preset = bridgeMode === "keybloom" ? payload.params["lightingPreset"] : undefined;
+    const requiresPreset = typeof preset === "string" && preset !== "screen-sync" && !payload.paused;
+    const outdated = "Restart the AuraSync bridge to use this KeyBloom effect.";
+    if (requiresPreset) {
+      const status = await getBridgeStatus(baseUrl);
+      if (!status.reachable) {
+        return { ok: false, hardwareConfirmed: false, error: status.error ?? "Bridge offline" };
+      }
+      if (status.keybloomProtocol !== 1) {
+        return { ok: false, hardwareConfirmed: false, error: outdated };
+      }
+    }
+    if (!isCurrent()) return superseded;
     const res = await fetchWithTimeout(`${baseUrl.replace(/\/+$/, "")}/api/mode`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -194,6 +248,48 @@ export async function sendModeToBridge(
       return { ok: false, hardwareConfirmed: false, error: `HTTP ${res.status}` };
     }
     const data = await res.json().catch(() => ({}));
+    const lightingLimit = getTargetLightingLimit(data, payload.deviceModel);
+    if (lightingLimit && bridgeMode !== "off" && !payload.paused) {
+      return { ok: false, hardwareConfirmed: false, error: lightingLimit };
+    }
+    if (requiresPreset) {
+      if (data.keybloomPreset !== preset || typeof data.requestedKeybloomRevision !== "number") {
+        return { ok: false, hardwareConfirmed: false, error: outdated };
+      }
+      const revision = data.requestedKeybloomRevision;
+      const deadline = Date.now() + 1800;
+      let status: BridgeStatus = data;
+      while (true) {
+        if (!isCurrent() || status.keybloomRevision !== revision || status.keybloomPreset !== preset) {
+          return superseded;
+        }
+        const limit = getTargetLightingLimit(status, payload.deviceModel);
+        if (limit) return { ok: false, hardwareConfirmed: false, error: limit };
+        const expected = payload.deviceModel;
+        const targetMatches = expected === "external"
+          ? Boolean(status.deviceModel && status.deviceModel !== "lenovo_loq" &&
+            (!status.externalDeviceModel || status.deviceModel === status.externalDeviceModel))
+          : !expected || expected === "auto" || expected === "all" || status.deviceModel === expected;
+        if (targetMatches && status.keybloomAppliedRevision === revision) {
+          if (status.transport === "2.4g") {
+            return { ok: true, hardwareConfirmed: false, sentOverReceiver: true };
+          }
+          return { ok: true, hardwareConfirmed: true };
+        }
+        if (!status.connected && status.lastError) {
+          return { ok: false, hardwareConfirmed: false, error: status.lastError };
+        }
+        if (Date.now() >= deadline) {
+          return { ok: true, hardwareConfirmed: false, error: status.lastError ?? "Waiting for a write to the selected keyboard" };
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        if (!isCurrent()) return superseded;
+        status = await getBridgeStatus(baseUrl);
+        if (!status.reachable) {
+          return { ok: false, hardwareConfirmed: false, error: status.error ?? "Bridge offline" };
+        }
+      }
+    }
     const confirmed =
       typeof data.hardwareConfirmed === "boolean"
         ? data.hardwareConfirmed
@@ -226,6 +322,8 @@ export async function sendCustomKeysToBridge(
       return { ok: false, hardwareConfirmed: false, error: `HTTP ${res.status}` };
     }
     const data = await res.json().catch(() => ({}));
+    const lightingLimit = getTargetLightingLimit(data, deviceModel);
+    if (lightingLimit) return { ok: false, hardwareConfirmed: false, error: lightingLimit };
     const confirmed =
       typeof data.hardwareConfirmed === "boolean"
         ? data.hardwareConfirmed
@@ -236,6 +334,19 @@ export async function sendCustomKeysToBridge(
     return { ok: true, hardwareConfirmed: confirmed, error: data.lastError || undefined };
   } catch (err) {
     return { ok: false, hardwareConfirmed: false, error: err instanceof Error ? err.message : "Bridge offline" };
+  }
+}
+
+export async function sendKeyBloomPulse(baseUrl: string, point: { x: number; y: number }) {
+  if (!isValidLocalBridgeUrl(baseUrl)) return;
+  try {
+    await fetchWithTimeout(baseUrl.replace(/\/+$/, "") + "/api/keybloom-pulse", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(point),
+    });
+  } catch {
+    // Pulses are transient. A disconnected bridge cannot replay them later.
   }
 }
 
@@ -260,7 +371,14 @@ export async function resetKeyboardBridge(baseUrl: string): Promise<{ ok: boolea
 
 export async function getBridgePreview(
   baseUrl: string
-): Promise<{ ok: boolean; mode?: string; keys?: Record<number, string> }> {
+): Promise<{
+  ok: boolean;
+  mode?: string;
+  keys?: Record<number, string>;
+  deviceModel?: KeyboardModel | null;
+  keybloomPreset?: string;
+  keybloomConfirmed?: boolean;
+}> {
   if (!isValidLocalBridgeUrl(baseUrl)) return { ok: false };
   try {
     const res = await fetchWithTimeout(`${baseUrl.replace(/\/+$/, "")}/api/preview`);
@@ -271,7 +389,14 @@ export async function getBridgePreview(
     for (const [k, v] of Object.entries(data.keys)) {
       mapped[Number(k)] = String(v);
     }
-    return { ok: true, mode: data.mode, keys: mapped };
+    return {
+      ok: true,
+      mode: data.mode,
+      keys: mapped,
+      deviceModel: data.deviceModel,
+      keybloomPreset: data.keybloomPreset,
+      keybloomConfirmed: data.keybloomConfirmed,
+    };
   } catch {
     return { ok: false };
   }

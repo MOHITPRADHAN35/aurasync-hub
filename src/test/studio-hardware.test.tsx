@@ -10,6 +10,7 @@ import {
   type HidDeviceLike,
 } from "../lib/hardwareAdapters";
 import { EVISION_98_KEYS, TRIMODE_75_KEYS } from "../lib/keyboardLayout";
+import { KEYBLOOM_PRESETS } from "../lib/keyBloomLighting";
 import { KeyboardPreview } from "../components/studio/KeyboardPreview";
 import { ColorPicker } from "../components/studio/ColorPicker";
 import { CalibrationDialog } from "../components/studio/CalibrationDialog";
@@ -17,14 +18,14 @@ import { WebControllerDrawer } from "../components/studio/WebControllerDrawer";
 import { StartupSplash } from "../components/studio/StartupSplash";
 import { sendCustomKeysToBridge, sendModeToBridge, setLaptopCapabilityOverride } from "../lib/hardwareBridge";
 
-function mountControllerHook() {
+function mountControllerHook(autoApplyStartup = false) {
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);
   let latest!: ReturnType<typeof useKeyboardController>;
 
   function Harness() {
-    latest = useKeyboardController();
+    latest = useKeyboardController({ autoApplyStartup });
     return null;
   }
 
@@ -99,38 +100,44 @@ describe("Hardware Adapter, Disconnection, Reconnection, Sync & Profile Persiste
     expect(reports.length).toBe(7);
   });
 
-  it("sends Bluetooth 75% Tri-Mode RGB live frame via WebHID Report ID 0x13 with valid checksum", async () => {
-    const btPackets: Array<{ id: number; payload: number[] }> = [];
-    const btHid: HidDeviceLike = {
+  it("sends 2.4 GHz frames with a valid checksum and refuses Bluetooth RGB writes", async () => {
+    const packets: Array<{ id: number; payload: number[] }> = [];
+    const receiver: HidDeviceLike = {
       opened: true,
       vendorId: 0x3554,
-      productId: 0xfa07,
-      productName: "75% Tri-Mode 5.0",
+      productId: 0xfa09,
+      productName: "75% Tri-Mode 2.4 GHz",
       collections: [{ usagePage: 0xff02, usage: 0x02, outputReports: [{}] }],
       open: async () => {},
       close: async () => {},
       sendReport: async (reportId, data) => {
-        btPackets.push({ id: reportId, payload: Array.from(data as Uint8Array) });
+        packets.push({ id: reportId, payload: Array.from(data as Uint8Array) });
       },
       sendFeatureReport: async () => {},
     };
 
     const res = await sendLedFrameOverWebHid(
-      btHid,
+      receiver,
       TRIMODE_75_KEYS,
       { 0: "#8B00FF", 16: "#0044FF" },
       100
     );
     expect(res.ok).toBe(true);
-    expect(res.confirmed).toBe(true);
-    expect(btPackets.length).toBeGreaterThanOrEqual(1);
-    for (const pkt of btPackets) {
+    expect(res.confirmed).toBe(false);
+    expect(packets.length).toBeGreaterThanOrEqual(1);
+    for (const pkt of packets) {
       expect(pkt.id).toBe(0x13);
       expect(pkt.payload.length).toBe(19);
       expect(pkt.payload[0]).toBe(0x88);
       const sum = (0x13 + pkt.payload.slice(0, 18).reduce((a, b) => a + b, 0)) & 0xff;
       expect(pkt.payload[18]).toBe(sum);
     }
+
+    packets.length = 0;
+    const bluetooth = { ...receiver, productId: 0xfa07 };
+    const bluetoothResult = await sendLedFrameOverWebHid(bluetooth, TRIMODE_75_KEYS, { 0: "#8B00FF" }, 100);
+    expect(bluetoothResult).toMatchObject({ ok: false, confirmed: false, error: expect.stringContaining("Switch to USB or 2.4 GHz") });
+    expect(packets).toEqual([]);
   });
 
   it("never reports RGB sync confirmed if bridge reports connected=false or hardware ACK missing", async () => {
@@ -351,6 +358,105 @@ describe("Hardware Adapter, Disconnection, Reconnection, Sync & Profile Persiste
       root.unmount();
     });
     container.remove();
+  });
+
+  it("resumes output when Apply follows a paused laptop-to-external switch", async () => {
+    const modes: Array<{ deviceModel?: string; paused?: boolean }> = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/api/mode") && init?.method === "POST") {
+        modes.push(JSON.parse(String(init.body)));
+      }
+      return new Response(JSON.stringify({
+        ok: true, connected: true, hardwareConfirmed: true, workerAlive: true,
+        activeMode: "keybloom", availableDevices: ["trimode_75", "lenovo_loq"],
+        externalDeviceModel: "trimode_75", deviceModel: "trimode_75",
+      }));
+    }));
+
+    const ctrl = mountControllerHook();
+    try {
+      await act(async () => ctrl.current.setSelectedDevice("lenovo_loq"));
+      await act(async () => ctrl.current.pushToHardware(true));
+      await act(async () => ctrl.current.setPaused(true));
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 180)); });
+      expect(modes.at(-1)).toMatchObject({ deviceModel: "lenovo_loq", paused: true });
+      await act(async () => ctrl.current.setSelectedDevice("external"));
+      await act(async () => ctrl.current.pushToHardware(true));
+
+      expect(modes.at(-1)).toMatchObject({ deviceModel: "external", paused: false });
+      expect(ctrl.current.paused).toBe(false);
+    } finally {
+      ctrl.unmount();
+    }
+  });
+
+  it("starts Rainbow on the saved target without clicking Apply", async () => {
+    const rainbow = KEYBLOOM_PRESETS.find((preset) => preset.label === "Rainbow")?.id;
+    expect(rainbow).toBeTruthy();
+    window.localStorage.setItem("aurasync_device", "external");
+    window.localStorage.setItem("aurasync_keybloom_lighting", JSON.stringify({ preset: "retro-snake" }));
+    const requests: object[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/api/mode") && init?.method === "POST") {
+        requests.push(JSON.parse(String(init.body)));
+      }
+      return new Response(JSON.stringify({
+        ok: true, connected: true, workerAlive: true, activeMode: "keybloom",
+        deviceModel: "trimode_75", externalDeviceModel: "trimode_75", transport: "2.4g",
+        keybloomProtocol: 1, keybloomPreset: rainbow, keybloomRevision: 1,
+        requestedKeybloomRevision: 1, keybloomAppliedRevision: 1,
+      }));
+    }));
+    const ctrl = mountControllerHook(true);
+    try {
+      await act(async () => {});
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 180)); });
+      expect(requests).toEqual([
+        expect.objectContaining({ mode: "keybloom", deviceModel: "external", paused: false,
+          params: expect.objectContaining({ lightingPreset: rainbow }) }),
+      ]);
+    } finally {
+      ctrl.unmount();
+    }
+  });
+
+  it("keeps a slower laptop command from overtaking an external Apply", async () => {
+    const targets: string[] = [];
+    const status = { ok: true, connected: true, hardwareConfirmed: true, workerAlive: true,
+      activeMode: "keybloom", availableDevices: ["trimode_75", "lenovo_loq"] };
+    let finishLaptop!: () => void;
+    const waitForLaptop = new Promise<void>((resolve) => { finishLaptop = resolve; });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/api/mode") && init?.method === "POST") {
+        const { deviceModel } = JSON.parse(String(init.body));
+        targets.push(deviceModel);
+        if (deviceModel === "lenovo_loq") await waitForLaptop;
+      }
+      return new Response(JSON.stringify(status));
+    }));
+
+    const ctrl = mountControllerHook();
+    let first: Promise<void> | undefined;
+    let second: Promise<void> | undefined;
+    try {
+      await act(async () => ctrl.current.setSelectedDevice("lenovo_loq"));
+      await act(async () => { first = ctrl.current.pushToHardware(true); });
+      expect(targets).toEqual(["lenovo_loq"]);
+      await act(async () => ctrl.current.setSelectedDevice("external"));
+      await act(async () => { second = ctrl.current.pushToHardware(true); });
+      expect(targets).toEqual(["lenovo_loq"]);
+      await act(async () => {
+        finishLaptop();
+        await Promise.all([first, second]);
+      });
+      expect(targets).toEqual(["lenovo_loq", "external"]);
+    } finally {
+      await act(async () => {
+        finishLaptop();
+        await Promise.allSettled([first, second]);
+      });
+      ctrl.unmount();
+    }
   });
 
   it("stops bridge when live sync turns off and pushes cleanly when turned back on", async () => {
@@ -627,8 +733,7 @@ describe("Hardware Adapter, Disconnection, Reconnection, Sync & Profile Persiste
       await Promise.resolve();
     });
 
-    expect(latest.selectedDevice).toBe("auto");
-    act(() => latest.setSelectedDevice("all"));
+    expect(latest.selectedDevice).toBe("all");
 
     const wheel = document.body.querySelector('[aria-label="Keyboard RGB White Balance Color Wheel"]') as HTMLElement | null;
     expect(wheel).not.toBeNull();

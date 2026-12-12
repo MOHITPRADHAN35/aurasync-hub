@@ -10,6 +10,7 @@ Endpoints:
   GET  /api/preview           -> Live per-key RGB snapshot matching physical hardware
   POST /api/mode              -> Switch mode & parameters (keybloom, ambilight, visualizer, banner, custom, off)
   POST /api/custom-keys       -> Set per-key custom hex colors { keys: { "0": "#RRGGBB", ... }, brightness: 100 }
+  POST /api/keybloom-pulse    -> Trigger a reactive effect at normalized coordinates
   GET/POST /api/loq-calibration
   GET/POST /api/external-calibration
   POST /api/calibration-test   -> Temporarily display one test color or spectrum on one keyboard
@@ -18,6 +19,7 @@ Endpoints:
 """
 
 import atexit
+from collections import deque
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass, field
@@ -62,6 +64,8 @@ from screen_sync import (
     Evision98Keyboard,
     apply_color_modulation,
 )
+from keybloom_lighting import PRESETS as KEYBLOOM_PRESETS, make_sampler as make_keybloom_sampler
+from lenovo_spectrum import LegionSpectrumKeyboard
 from keybloom_engine import (
     adjust_saturation,
     increase_brightness,
@@ -70,6 +74,7 @@ from keybloom_engine import (
 from audio_visualizer import BeatOnsetTracker, get_beat_bar_color
 from text_banner import GIANT_LETTERS
 from trimode_matrix import (
+    BLUETOOTH_LIGHTING_LIMIT,
     KEY_ID_TO_SWARM_MATRIX,
     TriMode75Keyboard,
     SWARM_KEY_GRID,
@@ -82,6 +87,7 @@ from lenovo_loq_rgb import (
     _probe_energy_white_backlight,
     calibrate_zone_rgb,
     detect_laptop_backlight_capability,
+    find_legion_spectrum_device,
     find_loq_rgb_device,
     load_calibration,
     load_laptop_capability_override,
@@ -153,7 +159,7 @@ def hex_to_rgb(hex_str):
 
 
 ALLOWED_MODES = frozenset({"keybloom", "ambilight", "visualizer", "banner", "custom", "off"})
-ALLOWED_DEVICE_PREFS = frozenset({"auto", "evision_98", "trimode_75", "lenovo_loq", "all"})
+ALLOWED_DEVICE_PREFS = frozenset({"auto", "external", "evision_98", "trimode_75", "lenovo_loq", "all"})
 MAX_BODY_BYTES = 65536
 DEFAULT_ALLOWED_ORIGINS = frozenset({
     "http://127.0.0.1:5179",
@@ -200,6 +206,12 @@ def _sanitize_params(mode, raw_params):
     if mode == "keybloom":
         zm = str(raw_params.get("zoneMode", "21_columns"))
         p["zoneMode"] = zm if zm in ("21_columns", "5_zones", "7_zones", "2d_grid") else "21_columns"
+        preset = str(raw_params.get("lightingPreset", "screen-sync"))
+        p["lightingPreset"] = preset if preset in KEYBLOOM_PRESETS else "screen-sync"
+        p["lightingSpeed"] = _clamp_float(raw_params.get("lightingSpeed"), 0.25, 3.0, 1.0)
+        for key, default in (("lightingColor1", "#28D6C5"), ("lightingColor2", "#AE52FF")):
+            value = raw_params.get(key)
+            p[key] = value if isinstance(value, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", value) else default
         p["brightnessFactor"] = _clamp_float(raw_params.get("brightnessFactor"), 1.0, 10.0, 5.0)
         p["saturationFactor"] = _clamp_float(raw_params.get("saturationFactor"), 1.0, 8.0, 6.5)
         p["colorChangeThreshold"] = _clamp_float(raw_params.get("colorChangeThreshold"), 0.01, 0.25, 0.04)
@@ -425,7 +437,7 @@ _last_enum_time = 0.0
 _last_enum_snapshot = {"hive98": False, "swarm": None, "loq": None, "white_levels": 0}
 
 
-def detect_attached_devices(force=False):
+def detect_attached_devices(force=False, active_receiver_path=None):
     """Rate-limited HID probe for 98% EVision, 75% Tri-Mode, and Laptop RGB / White Backlight."""
     global _last_enum_time, _last_enum_snapshot
     now = time.time()
@@ -444,11 +456,11 @@ def detect_attached_devices(force=False):
     except Exception:
         pass
     try:
-        swarm = find_swarm_device()
+        swarm = find_swarm_device(active_receiver_path)
     except Exception:
         pass
     try:
-        loq = find_loq_rgb_device()
+        loq = find_loq_rgb_device() or find_legion_spectrum_device()
     except Exception:
         pass
     if loq is None:
@@ -460,42 +472,31 @@ def detect_attached_devices(force=False):
     return _last_enum_snapshot
 
 
-def pick_active_device(preferred="auto", force=False):
-    """
-    Choose active primary physical hardware based on user preference and attached transports.
-    Returns (device_model, transport, vid, pid) or None.
-    """
-    snap = detect_attached_devices(force=force)
-    hive98 = snap["hive98"]
-    swarm = snap["swarm"]
-    loq = snap["loq"]
-    white_levels = int(snap.get("white_levels", 0) or 0)
-    has_laptop = (loq is not None) or (white_levels > 0)
-
-    if preferred == "lenovo_loq" and has_laptop:
-        if loq is not None:
-            return ("lenovo_loq", "internal", loq[0], loq[1])
-        return ("lenovo_loq", "internal-white", 0x17EF, 0x0001)
-    if preferred == "evision_98" and hive98:
-        return ("evision_98", "wired", EVISION_VID, EVISION_98_PID)
-    if preferred == "trimode_75" and swarm is not None:
-        return ("trimode_75", swarm[0], swarm[1], swarm[2])
-
-    if preferred in ("lenovo_loq", "evision_98", "trimode_75"):
-        return None
-
-    # Auto & "all" priority: external wired -> external wireless -> built-in laptop backlight
+def _attached_targets(snapshot, *, include_bluetooth=False):
+    """Enumerate RGB-capable routes in Auto priority order."""
+    targets = []
+    swarm = snapshot["swarm"]
+    laptop = snapshot["loq"]
     if swarm is not None and swarm[0] == "wired":
-        return ("trimode_75", swarm[0], swarm[1], swarm[2])
-    if hive98:
-        return ("evision_98", "wired", EVISION_VID, EVISION_98_PID)
-    if swarm is not None:
-        return ("trimode_75", swarm[0], swarm[1], swarm[2])
-    if loq is not None:
-        return ("lenovo_loq", "internal", loq[0], loq[1])
-    if white_levels > 0:
-        return ("lenovo_loq", "internal-white", 0x17EF, 0x0001)
-    return None
+        targets.append(("trimode_75", *swarm[:3]))
+    if snapshot["hive98"]:
+        targets.append(("evision_98", "wired", EVISION_VID, EVISION_98_PID))
+    if swarm is not None and (swarm[0] == "2.4g" or (include_bluetooth and swarm[0] == "bluetooth")):
+        targets.append(("trimode_75", *swarm[:3]))
+    if laptop is not None:
+        targets.append(("lenovo_loq", "internal", laptop[0], laptop[1]))
+    elif snapshot.get("white_levels", 0):
+        targets.append(("lenovo_loq", "internal-white", 0x17EF, 0x0001))
+    return targets
+
+
+def pick_active_device(preferred="auto", force=False, active_receiver_path=None):
+    candidates = _attached_targets(detect_attached_devices(force=force, active_receiver_path=active_receiver_path))
+    if preferred in ("auto", "all"):
+        return next(iter(candidates), None)
+    if preferred == "external":
+        return next((item for item in candidates if item[0] != "lenovo_loq"), None)
+    return next((item for item in candidates if item[0] == preferred), None)
 
 
 def check_device_present():
@@ -536,6 +537,13 @@ class AuraSyncBridgeController:
         self.brightness = 100
         self.params = {}
         self.custom_keys = {}
+        self.keybloom_pulses = deque(maxlen=12)
+        self.keybloom_revision = 0
+        self.keybloom_applied_revision = None
+        self._last_target_probe = time.monotonic()
+        self._target_probe_thread = None
+        self._target_probe_result = None
+        self._target_probe_misses = 0
         self.last_preview = {}
         self.generation = 0
 
@@ -559,7 +567,6 @@ class AuraSyncBridgeController:
         self.last_write_time = None
         self.write_success_count = 0
         self.write_error_count = 0
-        self._last_swarm_probe = 0.0
         self._last_loq_probe = 0.0
         self.last_sent_buf = None
         self.last_sent_time = 0.0
@@ -586,19 +593,28 @@ class AuraSyncBridgeController:
 
     def _build_loq_kb(self, cap_info):
         want_white = cap_info.get("effectiveCapability") == "white-backlit"
+        adapter = LegionSpectrumKeyboard if cap_info.get("hasPerKey") else LenovoLOQKeyboard
         if want_white:
-            rgb_inner = LenovoLOQKeyboard(calibration=self.loq_calibration) if cap_info.get("hasRgb") else None
+            rgb_inner = adapter(calibration=self.loq_calibration) if cap_info.get("hasRgb") else None
             return WhiteBacklitLaptopKeyboard(
                 white_levels=max(1, int(cap_info.get("whiteLevels") or 2)),
                 rgb_fallback=rgb_inner,
             )
-        return LenovoLOQKeyboard(calibration=self.loq_calibration)
+        return adapter(calibration=self.loq_calibration)
 
     def _ensure_kb(self):
         with self.usb_lock:
-            picked = pick_active_device(self.preferred_device, force=True)
+            picked = pick_active_device(self.preferred_device, force=True, active_receiver_path=self._active_receiver_path())
             if picked is None:
-                raise RuntimeError("No supported keyboard detected (98% EVision, 75% Tri-Mode, or Laptop Backlight).")
+                swarm = detect_attached_devices()["swarm"]
+                if swarm and swarm[0] == "bluetooth" and self.preferred_device in ("auto", "all", "external", "trimode_75"):
+                    raise OSError(BLUETOOTH_LIGHTING_LIMIT)
+                labels = {
+                    "external": "External RGB keyboard", "trimode_75": "Kreo Swarm 75%",
+                    "evision_98": "98% EVision", "lenovo_loq": "Lenovo laptop",
+                }
+                target = labels.get(self.preferred_device, "No supported RGB keyboard")
+                raise OSError(f"{target} is not connected.")
             model, transport, vid, pid = picked
             if (
                 self.calibration_test
@@ -665,7 +681,7 @@ class AuraSyncBridgeController:
                 self.battery = None
             elif model == "trimode_75":
                 kb = TriMode75Keyboard()
-                kb.connect()
+                kb.connect(detect_attached_devices()["swarm"])
                 self.device_model = "trimode_75"
                 self.transport = kb.transport
                 self.battery = kb.battery
@@ -695,6 +711,10 @@ class AuraSyncBridgeController:
                 self.loq_kb = None
 
             self.kb = kb
+            self._target_probe_misses = 0
+            self.last_preview = {}
+            self.keybloom_applied_revision = None
+            self.hardware_confirmed = False
             self.last_sent_buf = None
             self.last_sent_time = 0.0
             return self.kb
@@ -722,6 +742,8 @@ class AuraSyncBridgeController:
             self.transport = None
             self.battery = None
             self.hardware_confirmed = False
+            self.keybloom_applied_revision = None
+            self.last_preview = {}
 
     def _fast_hid_chunk(self, kb, cmd, offset, data_chunk):
         if not kb.dev:
@@ -782,7 +804,7 @@ class AuraSyncBridgeController:
         now = time.time()
         raw_bytes = bytes(out_buf)
         if raw_bytes == self.last_sent_buf and (now - self.last_sent_time) < 0.22:
-            return
+            return self.hardware_confirmed
 
         with self.usb_lock:
             if (
@@ -811,6 +833,7 @@ class AuraSyncBridgeController:
             else:
                 self.write_error_count += 1
                 self.last_error = "98% EVision HID write ACK missed or timed out"
+            return ack_ok
 
     def _send_swarm_scaled(self, kb, key_colors, brightness_pct, gen, stop_event):
         if stop_event.is_set() or gen != self.generation:
@@ -849,11 +872,8 @@ class AuraSyncBridgeController:
             for b in (m, *matrix_colors[m])
         )
         now = time.time()
-        # Wired keeps live stream ~1.5-2s; 2.4G refreshes tightly (0.32s); BT uses 0.65s so BLE queue never saturates
-        kb_transport = getattr(kb, "transport", "wired")
-        keepalive_s = 0.75 if kb_transport == "wired" else (0.65 if kb_transport == "bluetooth" else 0.32)
-        if sig == self.last_sent_buf and (now - self.last_sent_time) < keepalive_s:
-            return
+        if kb.transport != "2.4g" and sig == self.last_sent_buf and (now - self.last_sent_time) < 0.75:
+            return self.hardware_confirmed
 
         with self.usb_lock:
             if (
@@ -868,6 +888,7 @@ class AuraSyncBridgeController:
                 self.hardware_confirmed = True
                 self.last_write_time = self.last_sent_time
                 self.write_success_count += 1
+                return True
             except OSError as e:
                 self.hardware_confirmed = False
                 self.write_error_count += 1
@@ -886,6 +907,9 @@ class AuraSyncBridgeController:
                 self.device_model = "lenovo_loq"
                 self.transport = "internal-white" if isinstance(self.kb, WhiteBacklitLaptopKeyboard) else "internal"
                 self.battery = None
+                self.last_preview = {}
+                self.keybloom_applied_revision = None
+                return False
 
     def _zones_from_spatial(self, color_at_rc, ncols):
         """Chroma-weighted 4-zone reduction so vivid hues aren't washed out by white/grey pixels."""
@@ -986,7 +1010,9 @@ class AuraSyncBridgeController:
             for r, g, b in zones_rgb
         ]
 
-    def _send_loq_scaled(self, kb, zones_rgb, brightness_pct, gen, stop_event, update_preview=True):
+    def _send_loq_scaled(
+        self, kb, zones_rgb, brightness_pct, gen, stop_event, update_preview=True, per_key=None,
+    ):
         if stop_event.is_set() or gen != self.generation or kb is None:
             return
         scaled = self._scale_zones(zones_rgb, brightness_pct)
@@ -997,18 +1023,32 @@ class AuraSyncBridgeController:
             ):
                 return
             try:
-                wrote = kb.send_zones(scaled)
-                if update_preview:
-                    zone_hex = [f"#{r:02X}{g:02X}{b:02X}" for r, g, b in kb.output_colors(scaled)]
-                    self.last_preview = {
-                        str(kid): zone_hex[min(3, c // 4)]
-                        for kid, (r, c) in SWARM_KEY_GRID.items()
-                    }
+                if per_key is None:
+                    wrote = kb.send_zones(scaled)
+                    if update_preview:
+                        zone_hex = [f"#{r:02X}{g:02X}{b:02X}" for r, g, b in kb.output_colors(scaled)]
+                        self.last_preview = {
+                            str(kid): zone_hex[min(3, c // 4)]
+                            for kid, (_, c) in SWARM_KEY_GRID.items()
+                        }
+                else:
+                    level = max(0, min(1, brightness_pct / 100))
+
+                    def color_at(x, y):
+                        return tuple(int(channel * level) for channel in per_key(x, y))
+
+                    wrote = kb.send_pattern(color_at)
+                    if update_preview:
+                        self.last_preview = {
+                            str(kid): "#{:02X}{:02X}{:02X}".format(*kb.output_colors([color_at(c / 15, r / 5)])[0])
+                            for kid, (r, c) in SWARM_KEY_GRID.items()
+                        }
                 if wrote:
                     self.write_success_count += 1
                     if kb is self.kb:
                         self.hardware_confirmed = True
                         self.last_write_time = time.time()
+                return True
             except OSError as e:
                 self.write_error_count += 1
                 if kb is not self.loq_kb:
@@ -1110,7 +1150,7 @@ class AuraSyncBridgeController:
                 owns_keyboard = keyboard is None
                 if owns_keyboard:
                     if model == "lenovo_loq":
-                        keyboard = LenovoLOQKeyboard(calibration=self.loq_calibration)
+                        keyboard = self._build_loq_kb(self._get_laptop_capability())
                     elif model == "trimode_75":
                         keyboard = TriMode75Keyboard()
                     else:
@@ -1171,28 +1211,28 @@ class AuraSyncBridgeController:
                 buf[idx], buf[idx + 1], buf[idx + 2] = r, g, b
             self._send_scaled(kb, buf, bright, gen, stop_event)
 
-    def _emit_spatial(self, kb, color_at_rc, unmapped_fn, bright, gen, stop_event):
+    def _emit_spatial(self, kb, color_at_rc, unmapped_fn, bright, gen, stop_event, laptop_pattern=None):
+        def send_laptop(laptop, cols, update_preview):
+            zones, per_key = laptop_pattern(laptop) if laptop_pattern else (
+                self._zones_from_spatial(color_at_rc, cols), None
+            )
+            return self._send_loq_scaled(
+                laptop, zones, bright, gen, stop_event, update_preview=update_preview, per_key=per_key,
+            )
+
         if self._is_loq(kb):
-            zones = self._zones_from_spatial(color_at_rc, 16)
-            self._send_loq_scaled(kb, zones, bright, gen, stop_event, update_preview=True)
-            # In "all" mode, if Swarm woke up / reconnected while LOQ was carrying solo, re-attach Swarm
-            if self.preferred_device == "all" and (time.monotonic() - self._last_swarm_probe) >= 3.0:
-                self._last_swarm_probe = time.monotonic()
-                if find_swarm_device() is not None:
-                    raise OSError("Re-attaching Swarm 75% to dual sync")
-            return
+            return send_laptop(kb, 16, True)
         is_swarm = self._is_swarm(kb)
         ncols = 16 if is_swarm else 21
         self._maybe_attach_loq_mirror()
-        if self.loq_kb is not None:
-            zones = self._zones_from_spatial(color_at_rc, ncols)
-            self._send_loq_scaled(self.loq_kb, zones, bright, gen, stop_event, update_preview=False)
+        mirror = self.loq_kb
+        mirror_confirmed = mirror is None or send_laptop(mirror, ncols, False)
         if is_swarm:
             key_colors = {
                 kid: color_at_rc(r, c)
                 for kid, (r, c) in SWARM_KEY_GRID.items()
             }
-            self._send_swarm_scaled(kb, key_colors, bright, gen, stop_event)
+            primary_confirmed = self._send_swarm_scaled(kb, key_colors, bright, gen, stop_event)
         else:
             buf = bytearray(3 * EVISION_BUF_LEDS)
             for r in range(6):
@@ -1209,7 +1249,8 @@ class AuraSyncBridgeController:
                 buf[idx], buf[idx + 1], buf[idx + 2] = rc, gc, bc
             if unmapped_fn is not None:
                 self._fill_unmapped(buf, unmapped_fn)
-            self._send_scaled(kb, buf, bright, gen, stop_event)
+            primary_confirmed = self._send_scaled(kb, buf, bright, gen, stop_event)
+        return bool(primary_confirmed and mirror_confirmed)
 
     def _stop_worker_locked(self):
         # Stop active worker with its own dedicated Event (never clear it!)
@@ -1222,6 +1263,15 @@ class AuraSyncBridgeController:
         self.worker_thread = None
         self.worker_stop = None
         self.custom_wake.clear()
+
+    def keybloom_pulse(self, x, y):
+        point = (_clamp_float(x, 0, 1, -1), _clamp_float(y, 0, 1, -1))
+        if -1 in point:
+            raise ValueError("A pulse needs two normalized coordinates")
+        with self.lock:
+            preset = KEYBLOOM_PRESETS[self.params.get("lightingPreset", "screen-sync")]
+            if self.mode == "keybloom" and not self.paused and preset["pattern"] == "reaction":
+                self.keybloom_pulses.append((*point, time.monotonic()))
 
     def set_mode(self, mode, params=None, brightness=None, paused=None, preferred_device=None):
         if mode not in ALLOWED_MODES:
@@ -1237,10 +1287,19 @@ class AuraSyncBridgeController:
             if pref is not None:
                 self.preferred_device = pref
             if params is not None:
+                old_preset = self.params.get("lightingPreset")
                 self.params = _sanitize_params(mode, params)
+                if old_preset != self.params.get("lightingPreset"):
+                    self.keybloom_pulses.clear()
             if brightness is not None:
                 self.brightness = _clamp_int(brightness, 0, 100, self.brightness)
             new_paused = self.paused if paused is None else bool(paused)
+            active_preset = self.params.get("lightingPreset", "screen-sync")
+            revision = None
+            if mode == "keybloom" and active_preset != "screen-sync" and not new_paused:
+                self.keybloom_revision += 1
+                revision = self.keybloom_revision
+            self.keybloom_applied_revision = None
 
             # Live-update params/brightness without killing & restarting worker thread
             if (
@@ -1253,7 +1312,7 @@ class AuraSyncBridgeController:
             ):
                 self.paused = False
                 self.custom_wake.set()
-                return
+                return revision
 
             self.generation += 1
             self._stop_worker_locked()
@@ -1275,6 +1334,7 @@ class AuraSyncBridgeController:
                 daemon=True,
             )
             self.worker_thread.start()
+            return revision
 
     def set_custom_keys(self, keys_dict, brightness=None, preferred_device=None):
         if not isinstance(keys_dict, dict) or len(keys_dict) > 128:
@@ -1336,16 +1396,13 @@ class AuraSyncBridgeController:
             self._close_kb()
 
     def get_status(self):
-        snap = detect_attached_devices()
+        snap = detect_attached_devices(active_receiver_path=self._active_receiver_path())
         cap_info = self._get_laptop_capability(force=False)
-        has_laptop_hw = bool(cap_info.get("hasRgb") or int(cap_info.get("whiteLevels") or 0) > 0)
-        available = []
-        if snap["swarm"] is not None:
-            available.append("trimode_75")
-        if snap["hive98"]:
-            available.append("evision_98")
-        if snap["loq"] is not None or has_laptop_hw:
-            available.append("lenovo_loq")
+        candidates = _attached_targets(snap)
+        detected = _attached_targets(snap, include_bluetooth=True)
+        auto_target = candidates[0] if candidates else None
+        external_target = next((item for item in detected if item[0] != "lenovo_loq"), None)
+        available = [model for model, _, _, _ in detected]
 
         if self.kb is not None:
             connected = True
@@ -1371,6 +1428,10 @@ class AuraSyncBridgeController:
             battery = None
 
         worker_alive = bool(self.worker_thread is not None and self.worker_thread.is_alive())
+        swarm = snap["swarm"]
+        stale_swarm = self.kb is not None and model == "trimode_75" and (
+            swarm is None or swarm[0] != transport or transport == "bluetooth"
+        )
         return {
             "connected": connected,
             "vid": vid,
@@ -1379,12 +1440,20 @@ class AuraSyncBridgeController:
             "transport": transport,
             "battery": battery,
             "availableDevices": available,
+            "activeDevices": ([self.device_model] if self.kb is not None and self.device_model else [])
+                             + (["lenovo_loq"] if self.loq_kb is not None else []),
+            "autoDeviceModel": auto_target[0] if auto_target else None,
+            "externalDeviceModel": external_target[0] if external_target else None,
+            "deviceTransports": {
+                model: "internal-white" if model == "lenovo_loq" and cap_info.get("effectiveCapability") == "white-backlit" else transport
+                for model, transport, _, _ in detected
+            },
             "preferredDevice": self.preferred_device,
             "activeMode": self.mode,
             "paused": self.paused,
             "workerAlive": worker_alive,
             "lastError": self.last_error,
-            "hardwareConfirmed": self.hardware_confirmed,
+            "hardwareConfirmed": self.hardware_confirmed and not stale_swarm and transport != "2.4g",
             "lastWriteTime": self.last_write_time,
             "writeSuccessCount": self.write_success_count,
             "writeErrorCount": self.write_error_count,
@@ -1392,6 +1461,15 @@ class AuraSyncBridgeController:
             "customKeysCount": len(self.custom_keys),
             "conflict": "Vendor RGB Driver" if is_vendor_rgb_driver_running(model) else None,
             "laptopCapability": cap_info.get("effectiveCapability", "unknown"),
+            "laptopLighting": (
+                "white" if cap_info.get("effectiveCapability") == "white-backlit" else
+                ("per-key" if cap_info.get("hasPerKey") else "zones")
+                if cap_info.get("hasRgb") else None
+            ),
+            "keybloomProtocol": 1,
+            "keybloomPreset": self.params.get("lightingPreset", "screen-sync") if self.mode == "keybloom" else None,
+            "keybloomRevision": self.keybloom_revision,
+            "keybloomAppliedRevision": None if stale_swarm else self.keybloom_applied_revision,
             "autoLaptopCapability": cap_info.get("autoCapability", "unknown"),
             "laptopCapabilityOverride": cap_info.get("override", "auto"),
             "whiteBacklightLevels": int(cap_info.get("whiteLevels") or 0),
@@ -1409,8 +1487,14 @@ class AuraSyncBridgeController:
                 ncols = 16 if (self._is_swarm(kb) or self._is_loq(kb)) else 21
 
                 if mode == "keybloom":
-                    sampler = SafeScreenSampler(cols=ncols, rows=6)
-                    self._loop_keybloom(kb, sampler, ncols, gen, stop_event)
+                    with self.lock:
+                        preset = self.params.get("lightingPreset", "screen-sync")
+                    if preset == "screen-sync":
+                        sampler = SafeScreenSampler(cols=ncols, rows=6)
+                        self._loop_keybloom(kb, sampler, ncols, gen, stop_event)
+                    else:
+                        self._loop_keybloom_lighting(kb, gen, stop_event)
+                    continue
                 elif mode == "ambilight":
                     sampler = SafeScreenSampler(cols=ncols, rows=6)
                     with self.lock:
@@ -1463,6 +1547,9 @@ class AuraSyncBridgeController:
         is_swarm = self._is_swarm(kb)
         is_loq = self._is_loq(kb)
         while not stop_event.is_set() and gen == self.generation:
+            started = time.monotonic()
+            if self._lighting_target_changed(started):
+                return
             with self.lock:
                 keys_snapshot = dict(self.custom_keys)
                 bright = self.brightness
@@ -1481,7 +1568,7 @@ class AuraSyncBridgeController:
                     for kid in SWARM_KEY_GRID
                 }
                 self._send_swarm_scaled(kb, swarm_map, bright, gen, stop_event)
-                wait_s = 0.16
+                wait_s = max(0, 0.10 - (time.monotonic() - started)) if kb.transport == "2.4g" else 0.16
             else:
                 buf = bytearray(3 * EVISION_BUF_LEDS)
                 for kid, (r, g, b) in keys_snapshot.items():
@@ -1504,6 +1591,83 @@ class AuraSyncBridgeController:
                 r, g, b = col_color_fn(led_idx)
                 buf[idx], buf[idx + 1], buf[idx + 2] = r, g, b
 
+    def _active_receiver_path(self):
+        kb = self.kb
+        return kb.path if isinstance(kb, TriMode75Keyboard) and kb.transport == "2.4g" else None
+
+    def _probe_lighting_target(self, route, receiver_path):
+        _, preferred, _ = route
+        picked = pick_active_device(preferred, force=True, active_receiver_path=receiver_path)
+        self._target_probe_result = (route, picked)
+
+    def _lighting_target_changed(self, now):
+        route = (self.generation, self.preferred_device, self.kb)
+        completed = self._target_probe_result
+        if completed is not None:
+            self._target_probe_result = None
+            previous, picked = completed
+            if previous == route:
+                model, transport = picked[:2] if picked else (None, None)
+                changed = model != self.device_model or (model != "lenovo_loq" and transport != self.transport)
+                self._target_probe_misses = self._target_probe_misses + 1 if changed else 0
+                if changed and (self.transport != "2.4g" or transport == "wired" or self._target_probe_misses >= 2):
+                    self._target_probe_misses = 0
+                    return True
+        if now - self._last_target_probe < 3:
+            return False
+        if self._target_probe_result is not None or (
+            self._target_probe_thread is not None and self._target_probe_thread.is_alive()
+        ):
+            return False
+        self._last_target_probe = now
+        self._target_probe_thread = threading.Thread(
+            target=self._probe_lighting_target, args=(route, self._active_receiver_path()), daemon=True
+        )
+        self._target_probe_thread.start()
+        return False
+
+    def _loop_keybloom_lighting(self, kb, gen, stop_event):
+        previous = None
+        started = time.monotonic()
+        while not stop_event.is_set() and gen == self.generation:
+            now = time.monotonic()
+            with self.lock:
+                params = dict(self.params)
+                bright = self.brightness
+                pulses = tuple((x, y, now - when) for x, y, when in self.keybloom_pulses if now - when < 1)
+                revision = self.keybloom_revision
+            preset = params.get("lightingPreset", "screen-sync")
+            if preset == "screen-sync" or self._lighting_target_changed(now):
+                return
+            if preset != previous:
+                started, previous = now, preset
+            if self.kb is None:
+                raise OSError("Lighting keyboard disconnected")
+            kb = self.kb
+            cols = 16 if (self._is_swarm(kb) or self._is_loq(kb)) else 21
+            elapsed = now - started
+            full = make_keybloom_sampler(params, "per-key", elapsed, pulses)
+            grid = [[full(c / (cols - 1), r / 5) for c in range(cols)] for r in range(6)]
+
+            def laptop_pattern(laptop):
+                if isinstance(laptop, LegionSpectrumKeyboard):
+                    return [(0, 0, 0)] * 4, full
+                if isinstance(laptop, WhiteBacklitLaptopKeyboard):
+                    white = make_keybloom_sampler(params, "white", elapsed, pulses)
+                    return [white(0.5, 0.5)] * 4, None
+                zones = make_keybloom_sampler(params, "zones", elapsed, pulses)
+                return [zones((z + 0.5) / 4, 0.5) for z in range(4)], None
+
+            confirmed = self._emit_spatial(
+                kb, lambda r, c: grid[r][c], lambda led: full(min(20, led // 8) / 20, (led % 8) / 7),
+                bright, gen, stop_event, laptop_pattern=laptop_pattern,
+            )
+            with self.lock:
+                if gen == self.generation and revision == self.keybloom_revision:
+                    self.keybloom_applied_revision = revision if confirmed else None
+            interval = 0.10 if getattr(kb, "transport", "") == "2.4g" else 0.065
+            stop_event.wait(max(0.0, interval - (time.monotonic() - now)))
+
     def _loop_keybloom(self, kb, sampler, ncols, gen, stop_event):
         current_colors = None
         last_mode = None
@@ -1516,6 +1680,8 @@ class AuraSyncBridgeController:
                 params = dict(self.params)
                 bright = self.brightness
 
+            if params.get("lightingPreset", "screen-sync") != "screen-sync" or self._lighting_target_changed(time.monotonic()):
+                return
             zone_mode = params.get("zoneMode", "21_columns")
             bf = float(params.get("brightnessFactor", 5.0))
             sf = float(params.get("saturationFactor", 6.5))
@@ -1620,6 +1786,8 @@ class AuraSyncBridgeController:
         current_grid = [[(0, 0, 0) for _ in range(ncols)] for _ in range(6)]
         current_solid = (0, 0, 0)
         while not stop_event.is_set() and gen == self.generation:
+            if self._lighting_target_changed(time.monotonic()):
+                return
             t0 = time.time()
             with self.lock:
                 params = dict(self.params)
@@ -1710,6 +1878,8 @@ class AuraSyncBridgeController:
         smoothed_peaks = [0.0] * ncols
 
         while not stop_event.is_set() and gen == self.generation:
+            if self._lighting_target_changed(time.monotonic()):
+                return
             t0 = time.time()
             with self.lock:
                 params = dict(self.params)
@@ -1809,6 +1979,8 @@ class AuraSyncBridgeController:
         last_t = time.time()
 
         while not stop_event.is_set() and gen == self.generation:
+            if self._lighting_target_changed(time.monotonic()):
+                return
             now = time.time()
             dt = now - last_t
             last_t = now
@@ -1956,6 +2128,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send_json(200, {
                 "ok": True,
                 "mode": CONTROLLER.mode,
+                "deviceModel": CONTROLLER.device_model,
+                "keybloomPreset": CONTROLLER.params.get("lightingPreset") if CONTROLLER.mode == "keybloom" else None,
+                "keybloomConfirmed": (
+                    CONTROLLER.keybloom_applied_revision == CONTROLLER.keybloom_revision
+                    and CONTROLLER.keybloom_applied_revision is not None
+                ),
                 "keys": CONTROLLER.last_preview,
             }, origin)
         elif self.path.startswith("/api/layout"):
@@ -2014,20 +2192,23 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 brightness = data.get("brightness")
                 paused = data.get("paused")
                 preferred_device = data.get("deviceModel")
-                CONTROLLER.set_mode(
+                revision = CONTROLLER.set_mode(
                     mode,
                     params=params,
                     brightness=brightness,
                     paused=paused,
                     preferred_device=preferred_device,
                 )
-                self._send_json(200, {"ok": True, **CONTROLLER.get_status()}, origin)
+                self._send_json(200, {"ok": True, "requestedKeybloomRevision": revision, **CONTROLLER.get_status()}, origin)
             elif self.path == "/api/custom-keys":
                 keys = data.get("keys", {})
                 brightness = data.get("brightness")
                 preferred_device = data.get("deviceModel")
                 CONTROLLER.set_custom_keys(keys, brightness=brightness, preferred_device=preferred_device)
                 self._send_json(200, {"ok": True, **CONTROLLER.get_status()}, origin)
+            elif self.path == "/api/keybloom-pulse":
+                CONTROLLER.keybloom_pulse(data.get("x"), data.get("y"))
+                self._send_json(200, {"ok": True}, origin)
             elif self.path == "/api/calibration-test":
                 CONTROLLER.start_calibration_test(
                     data.get("target"), data.get("deviceModel", "auto"),

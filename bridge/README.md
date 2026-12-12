@@ -5,7 +5,7 @@ Background USB HID & ITE 4-Zone laptop backlight bridge for **AuraSync Hub** (`h
 ## Active Modules
 - `aurasync_bridge_server.py` — HTTP bridge server, device manager, dual-sync scheduler, calibration API
 - `screen_sync.py` — EVision 98 HID driver, spatial screen sampler, audio beat tracker
-- `trimode_matrix.py` — Wired/2.4G/BT 75% per-key matrix HID driver
+- `trimode_matrix.py` — Kreo Swarm detection and USB-C / 2.4 GHz per-key lighting
 - `lenovo_loq_rgb.py` — Lenovo LOQ / Legion 4-Zone RGB (`0x048D:0xC993`) & white backlight capability detector
 - `keybloom_engine.py` — KeyBloom HSV ambient interpolation helpers
 - `audio_visualizer.py` — Audio FFT beat onset & bar color engine

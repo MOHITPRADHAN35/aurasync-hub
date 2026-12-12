@@ -137,7 +137,7 @@ export function KeyboardPreview({
   const keys = propKeys ?? c?.activeKeys ?? EVISION_98_KEYS;
   const profile = c ? KEYBOARD_PROFILES[c.keyboardModel] : undefined;
   const showKnob = propHasRotaryKnob ?? profile?.hasRotaryKnob ?? true;
-  const isLaptop = propIsLaptop4Zone ?? c?.keyboardModel === "lenovo_loq";
+  const isLaptop = propIsLaptop4Zone ?? (c?.keyboardModel === "lenovo_loq" && c.laptopLighting !== "per-key");
   const isWhiteBacklit = propIsWhiteBacklit ?? Boolean(isLaptop && c?.isLaptopWhiteBacklit);
   const diagnosticMode = propDiagnosticMode ?? c?.settings.diagnosticOverlay ?? false;
   const diagnosticStatuses = propDiagStatuses ?? c?.validationReport.keyStatuses;
@@ -431,11 +431,11 @@ export function KeyboardPreview({
             <Button
               type="button"
               className="h-9 gap-2 text-[10px]"
-              disabled={c.sending}
+              aria-busy={c.sending}
               onClick={() => void c.apply()}
             >
               {c.sending ? <LoaderCircle className="animate-spin" /> : <Send />}
-              {c.sending ? "Sending…" : "Apply to Hardware"}
+              Apply to Hardware
             </Button>
           </div>
         </div>
@@ -506,9 +506,10 @@ export function SignalPreview({ controller: c }: { controller: KeyboardControlle
         ? "LIVE STREAM"
         : "SIMULATED";
 
+  const usesPreset = c.auraMode === "keybloom" && c.keyBloomLighting.preset !== "screen-sync";
   const colorSpace = c.isLaptopWhiteBacklit && c.keyboardModel === "lenovo_loq"
     ? "Luminance → White LED"
-    : "HSV → RGB";
+    : usesPreset ? "RGB effect" : "HSV → RGB";
 
   return (
     <aside className="signal-panel" ref={panel}>
@@ -574,8 +575,12 @@ export function SignalPreview({ controller: c }: { controller: KeyboardControlle
           <path d="M0 158h130m45 7h145m-40 10h95" stroke="var(--foreground)" opacity=".16" />
         </svg>
         <span className="scene-label">
-          {c.live && c.bridgeStatus.connected ? "LIVE CAPTURE" : "DEMO SOURCE"} /{" "}
-          {c.auraMode === "audio" ? "AUDIO" : c.auraMode === "text" ? "MARQUEE" : "SCREEN"}
+          {usesPreset ? "KEYBLOOM EFFECT" : (
+            <>
+              {c.live && c.bridgeStatus.connected ? "LIVE CAPTURE" : "DEMO SOURCE"} /{" "}
+              {c.auraMode === "audio" ? "AUDIO" : c.auraMode === "text" ? "MARQUEE" : "SCREEN"}
+            </>
+          )}
         </span>
       </div>
       <div className="zone-strip" aria-label="Zone color preview">
@@ -593,7 +598,7 @@ export function SignalPreview({ controller: c }: { controller: KeyboardControlle
           {c.keyboardModel === "lenovo_loq"
             ? c.isLaptopWhiteBacklit
               ? "WHITE BACKLIT"
-              : "4 ZONES"
+              : c.laptopLighting === "per-key" ? "PER-KEY RGB" : "4 ZONES"
             : `${zoneKeyIds.length} ZONES`}
         </span>
         <span>RIGHT EDGE</span>

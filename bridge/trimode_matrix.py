@@ -5,10 +5,10 @@
 Supports real-time zero-flash-wear per-key RGB streaming:
   - Wired USB-C (VID 0x258A, PID 0x010C, usage_page 0xFF00, Feature Report 520B):
       CMD 0x08 over Feature Report 0x06, up to ~18 FPS.
-  - 2.4 GHz Dongle (VID 0x3554, PID 0xFA09, usage_page 0xFF02, Report 0x13 20B) &
-    Bluetooth (VID 0x3554, PID 0xFA07, usage_page 0xFF02, Report 0x13 20B):
-      CMD 0x88 color-group frames (<= 126 bytes, 5 ms inter-packet gap).
+  - 2.4 GHz Dongle (VID 0x3554, PID 0xFA09, usage_page 0xFF02, Report 0x13 20B):
+      CMD 0x88 color-group frames while the receiver has an active keyboard link.
       NEVER writes flash/EEPROM settings over wireless.
+  - Bluetooth (VID 0x3554, PID 0xFA07): detection and read-only status.
 """
 
 import ctypes
@@ -25,6 +25,7 @@ SWARM_WIRELESS_VID = 0x3554
 SWARM_24G_PID = 0xFA09
 SWARM_BT_PID = 0xFA07
 SWARM_WIRELESS_USAGE_PAGE = 0xFF02
+BLUETOOTH_LIGHTING_LIMIT = "Kreo Bluetooth is connected. Switch to USB or 2.4 GHz for lighting."
 
 WIRED_REPORT_ID = 0x06
 WIRED_REPORT_LEN = 520
@@ -39,13 +40,13 @@ CMD_LIVE = 0x88
 CMD_PROFILE = 0x0A
 CMD_READ_BIT = 0x40
 LIVE_SUB_KEYS = 1
-LIVE_GAP = 0.006
-BT_LIVE_GAP = 0.018
+LIVE_SUB_SOLID = 2
+# Match the 10 ms spacing verified on the Kreo receiver.
+LIVE_GAP = 0.010
 LIVE_MAX_BYTES = 200
 LIVE_BUDGET_BYTES = 108
 WIRED_MIN_INTERVAL = 1.0 / 18.0
 WIRELESS_MIN_INTERVAL = 1.0 / 10.0
-BT_MIN_INTERVAL = 0.25
 
 SWARM_MATRIX_LEN = 126
 
@@ -101,14 +102,6 @@ SWARM_KEY_GRID = {
     98: (5, 10), 100: (5, 13), 101: (5, 14), 102: (5, 15),
     103: (0, 15),
 }
-
-# Reverse lookup for fast 16-col spatial sampling and wireless grouping
-SWARM_MATRIX_TO_POS = {
-    KEY_ID_TO_SWARM_MATRIX[kid]: (col / 15.0, row / 5.0)
-    for kid, (row, col) in SWARM_KEY_GRID.items()
-    if kid in KEY_ID_TO_SWARM_MATRIX
-}
-
 
 class _HIDP_CAPS(ctypes.Structure):
     _fields_ = [
@@ -183,7 +176,7 @@ def _probe_wireless_alive(path: bytes, timeout_s: float = 0.16) -> bool:
     return False
 
 
-def find_swarm_device():
+def find_swarm_device(active_receiver_path=None):
     """
     Detect 75% Tri-Mode RGB keyboard across wired USB-C, 2.4 GHz dongle, and Bluetooth.
     Returns (transport, vid, pid, path) or None.
@@ -196,25 +189,16 @@ def find_swarm_device():
                 return ("wired", SWARM_WIRED_VID, SWARM_WIRED_PID, path)
 
     # 2. Check 2.4 GHz dongle (0x3554:0xFA09) & Bluetooth (0x3554:0xFA07)
-    cand_24g = None
-    cand_bt = None
+    bluetooth = next((d for d in hid.enumerate(SWARM_WIRELESS_VID, SWARM_BT_PID)
+                      if d.get("usage_page") == SWARM_WIRELESS_USAGE_PAGE), None)
     for d in hid.enumerate(SWARM_WIRELESS_VID, SWARM_24G_PID):
-        if d.get("usage_page") == SWARM_WIRELESS_USAGE_PAGE:
-            cand_24g = ("2.4g", SWARM_WIRELESS_VID, SWARM_24G_PID, d["path"])
-            break
-    for d in hid.enumerate(SWARM_WIRELESS_VID, SWARM_BT_PID):
-        if d.get("usage_page") == SWARM_WIRELESS_USAGE_PAGE:
-            cand_bt = ("bluetooth", SWARM_WIRELESS_VID, SWARM_BT_PID, d["path"])
-            break
-
-    if cand_24g and cand_bt:
-        # If both enumerate (e.g. 2.4G receiver left plugged in while keyboard switched to BT),
-        # prefer whichever transport responds to read-only status ping 0x4A.
-        if _probe_wireless_alive(cand_24g[3]):
-            return cand_24g
-        return cand_bt
-
-    return cand_24g or cand_bt
+        if d.get("usage_page") != SWARM_WIRELESS_USAGE_PAGE:
+            continue
+        if (active_receiver_path == d["path"] and bluetooth is None) or _probe_wireless_alive(d["path"]):
+            return ("2.4g", SWARM_WIRELESS_VID, SWARM_24G_PID, d["path"])
+    if bluetooth is not None:
+        return ("bluetooth", SWARM_WIRELESS_VID, SWARM_BT_PID, bluetooth["path"])
+    return None
 
 
 def _build_wireless_packet(cmd: int, total: int, index: int, sub: int, chunk: bytes) -> bytes:
@@ -248,10 +232,6 @@ def _parse_wireless_packet(raw: bytes):
         "error": bool(raw[2] & 0x80),
         "data": bytes(raw[5:5 + (raw[4] & 0x0F)]),
     }
-
-
-def _color_dist(a: tuple, b: tuple) -> int:
-    return abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2])
 
 
 def _median_cut(groups: dict, max_groups: int) -> dict:
@@ -303,11 +283,7 @@ def _median_cut(groups: dict, max_groups: int) -> dict:
 
 
 def encode_wireless_live_frame(colors_by_matrix: dict, budget: int = LIVE_BUDGET_BYTES) -> bytes:
-    """
-    Pack {matrix_idx: (r, g, b)} into <= budget bytes of [R, G, B, count, *indices] groups
-    using strict left-to-right spatial bands with chroma-weighted averaging so colors
-    never bleed across opposite sides of the keyboard over 2.4G/BT.
-    """
+    """Compress the frame colors while keeping each key in its original position."""
     lit = {
         idx: rgb
         for idx, rgb in colors_by_matrix.items()
@@ -322,40 +298,7 @@ def encode_wireless_live_frame(colors_by_matrix: dict, budget: int = LIVE_BUDGET
         exact.setdefault(rgb, []).append(idx)
 
     max_groups = max(1, (budget - len(lit)) // 4)
-    if len(exact) <= max_groups:
-        groups = exact
-    else:
-        # Pure spatial quantization across horizontal bands (plus 2D split if budget allows >= 6)
-        cols_bands = min(max_groups, 6)
-        row_bands = 2 if max_groups >= cols_bands * 2 else 1
-        cells = {}
-        for idx in lit:
-            x, y = SWARM_MATRIX_TO_POS.get(idx, (0.5, 0.5))
-            xb = min(cols_bands - 1, max(0, int(x * cols_bands)))
-            yb = min(row_bands - 1, max(0, int(y * row_bands)))
-            cells.setdefault((xb, yb), []).append(idx)
-
-        groups = {}
-        for ks in cells.values():
-            wr = wg = wb = tw = 0.0
-            for i in ks:
-                cr, cg, cb = lit[i]
-                cmax = max(cr, cg, cb) / 255.0
-                cmin = min(cr, cg, cb) / 255.0
-                w = ((cmax - cmin) ** 1.3) * (cmax ** 0.3 + 0.1) + 0.03
-                wr += cr * w
-                wg += cg * w
-                wb += cb * w
-                tw += w
-            avg = (
-                int(round(wr / tw)),
-                int(round(wg / tw)),
-                int(round(wb / tw)),
-            ) if tw > 0.0 else lit[ks[0]]
-            groups.setdefault(avg, []).extend(ks)
-
-        if len(lit) + 4 * len(groups) > budget:
-            groups = _median_cut(groups, max(1, (budget - len(lit)) // 4))
+    groups = _median_cut(exact, max_groups)
 
     out = bytearray()
     for (r, g, b), ks in groups.items():
@@ -379,6 +322,15 @@ def build_wired_live_report(colors_by_matrix: dict) -> bytes:
     return bytes(report)
 
 
+def build_receiver_lighting_reports(colors_by_matrix: dict) -> list[bytes]:
+    colors = set(colors_by_matrix.values())
+    if not any(any(rgb) for rgb in colors):
+        return _split_wireless_packets(CMD_LIVE, LIVE_SUB_SOLID, bytes(3))
+    if len(colors) == 1 and set(KEY_ID_TO_SWARM_MATRIX.values()).issubset(colors_by_matrix):
+        return _split_wireless_packets(CMD_LIVE, LIVE_SUB_SOLID, bytes(next(iter(colors))))
+    return _split_wireless_packets(CMD_LIVE, LIVE_SUB_KEYS, encode_wireless_live_frame(colors_by_matrix))
+
+
 class TriMode75Keyboard:
     """Unified wired + wireless live-streaming interface for 75% Tri-Mode RGB keyboards."""
 
@@ -391,8 +343,8 @@ class TriMode75Keyboard:
         self.battery = None
         self._last_live = 0.0
 
-    def connect(self):
-        found = find_swarm_device()
+    def connect(self, found=None):
+        found = found or find_swarm_device()
         if not found:
             raise RuntimeError(
                 "75% Tri-Mode RGB keyboard not found (checked Wired 0x258A:0x010C, 2.4G 0x3554:0xFA09, BT 0x3554:0xFA07)."
@@ -449,14 +401,11 @@ class TriMode75Keyboard:
 
     def send_matrix_rgb(self, colors_by_matrix: dict):
         """Stream per-key RGB to hardware in real time (zero flash writes)."""
+        if self.transport == "bluetooth":
+            raise OSError(BLUETOOTH_LIGHTING_LIMIT)
         if not self.dev:
-            return
-        if self.transport == "wired":
-            min_interval = WIRED_MIN_INTERVAL
-        elif self.transport == "bluetooth":
-            min_interval = BT_MIN_INTERVAL
-        else:
-            min_interval = WIRELESS_MIN_INTERVAL
+            raise OSError("Kreo Swarm RGB endpoint is closed")
+        min_interval = WIRED_MIN_INTERVAL if self.transport == "wired" else WIRELESS_MIN_INTERVAL
         wait = self._last_live + min_interval - time.monotonic()
         if wait > 0:
             time.sleep(wait)
@@ -467,20 +416,15 @@ class TriMode75Keyboard:
             if report[:WIRED_HEADER_LEN] != WIRED_LIVE_HEADER:
                 raise RuntimeError("Refused invalid wired live header")
             rc = self.dev.send_feature_report(report)
-            if rc < 0:
-                raise OSError("Swarm wired HID feature write failed")
+            if rc != len(report):
+                raise OSError(f"Kreo Swarm USB lighting write returned {rc} of {len(report)} bytes")
             return
 
-        # Wireless (2.4G / Bluetooth): BLE HOGP needs wider inter-packet pacing (18 ms) than 2.4G (6 ms)
-        is_bt = self.transport == "bluetooth"
-        budget = 88 if is_bt else LIVE_BUDGET_BYTES
-        pkt_gap = BT_LIVE_GAP if is_bt else LIVE_GAP
-        frame = encode_wireless_live_frame(colors_by_matrix, budget=budget)
-        for pkt in _split_wireless_packets(CMD_LIVE, LIVE_SUB_KEYS, frame):
+        for pkt in build_receiver_lighting_reports(colors_by_matrix):
             rc = self.dev.write(pkt)
-            if rc < 0:
-                raise OSError(f"Swarm {self.transport} HID write failed")
-            time.sleep(pkt_gap)
+            if rc != len(pkt):
+                raise OSError(f"Kreo Swarm {self.transport} lighting write returned {rc} of {len(pkt)} bytes")
+            time.sleep(LIVE_GAP)
         self._drain_input()
 
     def end_direct(self):

@@ -175,9 +175,7 @@ export function CalibrationDialog({
     const deviceModel =
       target === "loq"
         ? "lenovo_loq"
-        : c.selectedDevice === "trimode_75" || c.selectedDevice === "evision_98"
-          ? c.selectedDevice
-          : "auto";
+        : c.detectedExternal ?? "auto";
     setTesting(true);
     try {
       await queues.current[target].running;

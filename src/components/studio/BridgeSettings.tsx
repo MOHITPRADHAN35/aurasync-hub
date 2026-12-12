@@ -22,20 +22,12 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+import { TargetKeyboardSelect } from "./TargetKeyboardSelect";
 import { Switch } from "@/components/ui/switch";
 import { isWebHidAvailable } from "@/lib/hardwareAdapters";
-import { KEYBOARD_PROFILES, type KeyboardModel } from "@/lib/keyboardLayout";
 import {
   isValidLocalBridgeUrl,
   validateMapping,
-  type DevicePreference,
   type LaptopCapabilityOverride,
 } from "@/lib/hardwareBridge";
 import type { KeyboardController } from "./KeyboardPreview";
@@ -68,12 +60,11 @@ export function BridgeSettings({
     onOpenChange(false);
   }
 
-  const available = new Set(c.bridgeStatus.availableDevices ?? []);
   const capLabel =
     c.laptopCapability === "white-backlit"
       ? `White Backlit Only${c.whiteBacklightLevels > 0 ? ` (${c.whiteBacklightLevels}-level)` : ""}`
       : c.laptopCapability === "rgb"
-        ? "Full RGB (4-Zone / Spectrum)"
+        ? c.laptopLighting === "per-key" ? "Spectrum Per-Key RGB" : "4-Zone RGB"
         : "Not detected";
 
   return (
@@ -126,32 +117,7 @@ export function BridgeSettings({
 
           <div className="space-y-2 border-t border-border pt-3">
             <Label>Target Keyboard & Dual Sync</Label>
-            <Select
-              value={c.selectedDevice}
-              onValueChange={(v) => c.setSelectedDevice(v as DevicePreference)}
-            >
-              <SelectTrigger className="text-xs">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="auto">
-                  Auto Priority (External → Laptop Backlight)
-                </SelectItem>
-                <SelectItem value="all">
-                  Sync All Connected Keyboards (Dual Sync)
-                </SelectItem>
-                {(Object.keys(KEYBOARD_PROFILES) as KeyboardModel[]).map((id) => {
-                  const prof = KEYBOARD_PROFILES[id];
-                  const isAttached = available.has(id);
-                  return (
-                    <SelectItem key={id} value={id}>
-                      {prof.name} ({prof.expectedKeyCount} keys)
-                      {isAttached ? " — Attached" : ""}
-                    </SelectItem>
-                  );
-                })}
-              </SelectContent>
-            </Select>
+            <TargetKeyboardSelect controller={c} className="text-xs" />
           </div>
 
           <div className="space-y-2 rounded-lg border border-border bg-card p-3">

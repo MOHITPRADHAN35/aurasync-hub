@@ -188,7 +188,7 @@ export function WebControllerDrawer({
               variant="outline"
               size="sm"
               className="gap-1.5 text-xs"
-              disabled={c.sending}
+              aria-busy={c.sending}
               onClick={() => void c.apply()}
             >
               <Send className="size-3.5" />

@@ -1,0 +1,318 @@
+[
+  {
+    "id": "screen-sync",
+    "label": "Screen Sync",
+    "group": "Sources",
+    "pattern": "screen",
+    "palette": "primary",
+    "zone": "screen-sync",
+    "white": "breathing"
+  },
+  {
+    "id": "off",
+    "label": "Off",
+    "group": "Basics",
+    "pattern": "off",
+    "palette": "primary",
+    "zone": "off",
+    "white": "off"
+  },
+  {
+    "id": "solid",
+    "label": "Fixed On",
+    "group": "Basics",
+    "pattern": "solid",
+    "palette": "primary",
+    "zone": "solid",
+    "white": "solid"
+  },
+  {
+    "id": "breathing",
+    "label": "Breathing",
+    "group": "Basics",
+    "pattern": "breath",
+    "palette": "primary",
+    "zone": "breathing",
+    "white": "breathing",
+    "motion": [0.38, 1.7]
+  },
+  {
+    "id": "heartbeat",
+    "label": "Heartbeat",
+    "group": "Basics",
+    "pattern": "heartbeat",
+    "palette": "primary",
+    "zone": "heartbeat",
+    "white": "heartbeat",
+    "motion": [0.8]
+  },
+  {
+    "id": "color-cycle",
+    "label": "Color Cycle",
+    "group": "Basics",
+    "pattern": "flow",
+    "palette": "rainbow",
+    "zone": "color-cycle",
+    "white": "breathing",
+    "motion": [0, 0, 0.14]
+  },
+  {
+    "id": "spectrum-fade",
+    "label": "Spectrum Fade",
+    "group": "Basics",
+    "pattern": "flow",
+    "palette": "blend",
+    "zone": "spectrum-fade",
+    "white": "breathing",
+    "motion": [0, 0, 0.27],
+    "colors": ["#B147FF", "#08DCFF"]
+  },
+  {
+    "id": "rainbow-wave",
+    "label": "Rainbow",
+    "group": "Waves",
+    "pattern": "flow",
+    "palette": "rainbow",
+    "zone": "rainbow-wave",
+    "white": "breathing",
+    "motion": [1, 0, -0.23]
+  },
+  {
+    "id": "reverse-rainbow",
+    "label": "Reverse Rainbow",
+    "group": "Waves",
+    "pattern": "flow",
+    "palette": "rainbow",
+    "zone": "reverse-rainbow",
+    "white": "breathing",
+    "motion": [1, 0, 0.23]
+  },
+  {
+    "id": "rainbow-wheel",
+    "label": "Rainbow Wheel",
+    "group": "Waves",
+    "pattern": "wheel",
+    "palette": "rainbow",
+    "zone": "rainbow-wave",
+    "white": "breathing",
+    "motion": [0.22]
+  },
+  {
+    "id": "aurora",
+    "label": "Aurora",
+    "group": "Waves",
+    "pattern": "aurora",
+    "palette": "rainbow",
+    "zone": "aurora",
+    "white": "breathing",
+    "motion": [0.45]
+  },
+  {
+    "id": "gradient-wave",
+    "label": "Gradient Wave",
+    "group": "Waves",
+    "pattern": "flow",
+    "palette": "blend",
+    "zone": "gradient-wave",
+    "white": "breathing",
+    "motion": [1.3, 0.27, -0.38],
+    "colors": ["#28D6C5", "#AE52FF"]
+  },
+  {
+    "id": "neon-stream",
+    "label": "Neon Stream",
+    "group": "Waves",
+    "pattern": "beam",
+    "palette": "blend",
+    "zone": "neon-stream",
+    "white": "breathing",
+    "motion": [2, -0.3, -0.8, 0.27],
+    "colors": ["#FE40DA", "#1BEBFF"]
+  },
+  {
+    "id": "comet",
+    "label": "Comet",
+    "group": "Waves",
+    "pattern": "beam",
+    "palette": "blend",
+    "zone": "comet",
+    "white": "heartbeat",
+    "motion": [1, 0, -0.47, 0.2],
+    "colors": ["#FFC955", "#FF6226"]
+  },
+  {
+    "id": "scanner",
+    "label": "Scanner",
+    "group": "Waves",
+    "pattern": "scan",
+    "palette": "primary",
+    "zone": "scanner",
+    "white": "breathing",
+    "motion": [0.34, 3.6],
+    "colors": ["#FF3460", "#FF85A1"]
+  },
+  {
+    "id": "center-out",
+    "label": "Center Out",
+    "group": "Waves",
+    "pattern": "rings",
+    "palette": "blend",
+    "zone": "center-out",
+    "white": "breathing",
+    "motion": [1.8, -0.49, 0.08],
+    "colors": ["#00F5DA", "#4A79FF"]
+  },
+  {
+    "id": "ripples",
+    "label": "Shining Ripples",
+    "group": "Waves",
+    "pattern": "rings",
+    "palette": "rainbow",
+    "zone": "center-out",
+    "white": "breathing",
+    "motion": [3.2, -0.75, 0.61]
+  },
+  {
+    "id": "shadow-fade",
+    "label": "Disappearing Shadow",
+    "group": "Waves",
+    "pattern": "shadow",
+    "palette": "blend",
+    "zone": "shadow-fade",
+    "white": "breathing",
+    "motion": [0.26],
+    "colors": ["#4727B6", "#FD5CFF"]
+  },
+  {
+    "id": "flash-away",
+    "label": "Flash Away",
+    "group": "Waves",
+    "pattern": "beam",
+    "palette": "blend",
+    "zone": "flash-away",
+    "white": "heartbeat",
+    "motion": [1, 0.6, -0.94, 0.17],
+    "colors": ["#6179FF", "#FFFFFF"]
+  },
+  {
+    "id": "raindrops",
+    "label": "Raindrops",
+    "group": "Particles",
+    "pattern": "rain",
+    "palette": "blend",
+    "zone": "gradient-wave",
+    "white": "breathing",
+    "motion": [0.47, 0.34, 16, 1],
+    "colors": ["#14369B", "#6FFFFF"]
+  },
+  {
+    "id": "matrix-rain",
+    "label": "Matrix Rain",
+    "group": "Particles",
+    "pattern": "rain",
+    "palette": "blend",
+    "zone": "neon-stream",
+    "white": "breathing",
+    "motion": [0.62, 0.51, 21, 2],
+    "colors": ["#005F19", "#58FF7F"]
+  },
+  {
+    "id": "snowfall",
+    "label": "Snowfall",
+    "group": "Particles",
+    "pattern": "rain",
+    "palette": "blend",
+    "zone": "aurora",
+    "white": "breathing",
+    "motion": [0.19, 0.18, 14, 3],
+    "colors": ["#6E90FF", "#E2F6FF"]
+  },
+  {
+    "id": "starlight",
+    "label": "Twinkling Stars",
+    "group": "Particles",
+    "pattern": "spark",
+    "palette": "blend",
+    "zone": "spectrum-fade",
+    "white": "breathing",
+    "motion": [0.52, 12, 1],
+    "colors": ["#312471", "#FFF2BF"]
+  },
+  {
+    "id": "fireflies",
+    "label": "Fireflies",
+    "group": "Particles",
+    "pattern": "spark",
+    "palette": "blend",
+    "zone": "breathing",
+    "white": "breathing",
+    "motion": [0.31, 7, 3],
+    "colors": ["#5CA32D", "#D8FF61"]
+  },
+  {
+    "id": "retro-snake",
+    "label": "Retro Snake",
+    "group": "Particles",
+    "pattern": "snake",
+    "palette": "blend",
+    "zone": "scanner",
+    "white": "breathing",
+    "motion": [0.18],
+    "colors": ["#208E13", "#D9FF52"]
+  },
+  {
+    "id": "checkerboard",
+    "label": "Checkerboard",
+    "group": "Patterns",
+    "pattern": "checker",
+    "palette": "blend",
+    "zone": "gradient-wave",
+    "white": "heartbeat",
+    "motion": [0.65],
+    "colors": ["#9C3CFF", "#04D9E9"]
+  },
+  {
+    "id": "embers",
+    "label": "Embers",
+    "group": "Patterns",
+    "pattern": "terrain",
+    "palette": "blend",
+    "zone": "embers",
+    "white": "breathing",
+    "motion": [0.79, 1],
+    "colors": ["#920818", "#FFE337"]
+  },
+  {
+    "id": "ice-drift",
+    "label": "Ice Drift",
+    "group": "Patterns",
+    "pattern": "terrain",
+    "palette": "blend",
+    "zone": "ice-drift",
+    "white": "breathing",
+    "motion": [0.26, -1],
+    "colors": ["#1756C9", "#9BF9FF"]
+  },
+  {
+    "id": "reaction",
+    "label": "Reaction",
+    "group": "Reactive",
+    "pattern": "reaction",
+    "palette": "primary",
+    "zone": "reaction",
+    "white": "reaction",
+    "motion": [0],
+    "colors": ["#16E3FE", "#FFFFFF"]
+  },
+  {
+    "id": "reactive-ripple",
+    "label": "Reactive Ripple",
+    "group": "Reactive",
+    "pattern": "reaction",
+    "palette": "primary",
+    "zone": "reactive-ripple",
+    "white": "reaction",
+    "motion": [1],
+    "colors": ["#B96CFF", "#FFFFFF"]
+  }
+]

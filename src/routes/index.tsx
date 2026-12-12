@@ -6,8 +6,6 @@ import {
   Brush,
   ChevronRight,
   CircleHelp,
-  Cpu,
-  Keyboard,
   Monitor,
   Moon,
   Palette,
@@ -41,7 +39,7 @@ import { useScrollChoreography } from "@/hooks/useScrollChoreography";
 import { useTheme } from "@/hooks/useTheme";
 import type { Mode } from "@/lib/effects";
 import { KEYBOARD_PROFILES, TOTAL_CHANNELS } from "@/lib/keyboardLayout";
-import type { DevicePreference } from "@/lib/hardwareBridge";
+import { TARGET_LABELS, TargetKeyboardSelect } from "@/components/studio/TargetKeyboardSelect";
 import { modeForView, parseView, viewForMode, type ViewName } from "@/lib/views";
 
 export const Route = createFileRoute("/")({
@@ -89,7 +87,7 @@ const MODES = [
 ];
 
 function Index() {
-  const c = useKeyboardController();
+  const c = useKeyboardController({ autoApplyStartup: true });
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [controllerOpen, setControllerOpen] = useState(false);
   const [calibrationOpen, setCalibrationOpen] = useState(false);
@@ -120,19 +118,12 @@ function Index() {
 
   const activeProfileMeta = KEYBOARD_PROFILES[c.keyboardModel];
   const headerDeviceName =
-    c.selectedDevice === "all"
-      ? "Dual Sync (All)"
-      : activeProfileMeta?.name ?? "External Keyboard";
+    c.selectedDevice === "external" && c.detectedExternal === "trimode_75"
+      ? "Kreo Swarm 75%" : TARGET_LABELS[c.selectedDevice];
   const usbBadge =
     c.bridgeStatus.vid && c.bridgeStatus.pid
       ? `USB HID ${c.bridgeStatus.vid}:${c.bridgeStatus.pid}`
       : "USB HID 0x320F:0x5055";
-  const laptopTag =
-    c.laptopCapability === "white-backlit"
-      ? "White Backlit"
-      : c.laptopCapability === "rgb"
-        ? "Laptop 4-Zone RGB"
-        : null;
 
   return (
     <TooltipProvider delayDuration={200}>
@@ -298,47 +289,7 @@ function Index() {
             </nav>
 
             <div className="sidebar-device">
-              <div className="device-mini">
-                <Keyboard className="size-6 text-muted-foreground" />
-                <div>
-                  <p>{activeProfileMeta?.name ?? "98% EVision RGB"}</p>
-                  <small>
-                    {c.activeKeys.length} keys · {c.bridgeStatus.transport ?? "USB"}
-                    {c.bridgeStatus.battery !== null && c.bridgeStatus.battery !== undefined
-                      ? ` · ${c.bridgeStatus.battery}%`
-                      : ""}
-                  </small>
-                </div>
-              </div>
-
-              <div className="mt-3">
-                <Select
-                  value={c.selectedDevice}
-                  onValueChange={(v) => c.setSelectedDevice(v as DevicePreference)}
-                >
-                  <SelectTrigger aria-label="Target keyboard" className="h-7 text-[10px]">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="auto">Auto Priority</SelectItem>
-                    <SelectItem value="all">Sync All Keyboards</SelectItem>
-                    <SelectItem value="evision_98">98% EVision RGB</SelectItem>
-                    <SelectItem value="trimode_75">75% Tri-Mode RGB</SelectItem>
-                    <SelectItem value="lenovo_loq">Lenovo LOQ (Laptop)</SelectItem>
-                    <SelectItem value="generic_60">Compact 60% ANSI</SelectItem>
-                    <SelectItem value="generic_65">Compact 65% ANSI</SelectItem>
-                    <SelectItem value="generic_tkl">TKL 80%</SelectItem>
-                    <SelectItem value="generic_96">Compact 96%</SelectItem>
-                    <SelectItem value="generic_100">Full-Size 100%</SelectItem>
-                    <SelectItem value="split_ergo">Split Ergonomic</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-
-              <div className="mt-3 flex items-center gap-2 font-mono text-[9px] text-muted-foreground">
-                <Cpu className="size-3 shrink-0" />
-                {laptopTag ? laptopTag.toUpperCase() : c.mapping ? "BRIDGE MAPPED" : "BRIDGE READY"}
-              </div>
+              <TargetKeyboardSelect controller={c} className="h-8 text-xs" />
             </div>
           </aside>
 
@@ -347,8 +298,7 @@ function Index() {
               <div>
                 <h1>{active?.name}</h1>
                 <p>
-                  {active?.subtitle}
-                  {auraMode === "keybloom" ? " · Screen-to-keyboard color engine" : ""}
+                  {auraMode === "keybloom" ? "Screen sync and animated keyboard lighting" : active?.subtitle}
                 </p>
               </div>
               <div className="preview-state">

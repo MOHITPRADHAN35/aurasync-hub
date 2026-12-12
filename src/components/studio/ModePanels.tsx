@@ -28,6 +28,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { LIMITS } from "@/lib/effects";
+import { KEYBLOOM_PRESETS, isReactiveKeyBloom, keyBloomOutputPreset } from "@/lib/keyBloomLighting";
 import { exportKeymap, parseKeymap, toKeyDefinitions } from "@/lib/keyboard";
 import { TOTAL_CHANNELS } from "@/lib/keyboardLayout";
 import type { KeyboardController } from "./KeyboardPreview";
@@ -95,7 +96,99 @@ export function ModePanel({ controller: c }: { controller: KeyboardController })
   );
 }
 
+const keyBloomGroups = new Map<string, typeof KEYBLOOM_PRESETS>();
+for (const preset of KEYBLOOM_PRESETS) {
+  const group = keyBloomGroups.get(preset.group) ?? [];
+  group.push(preset);
+  keyBloomGroups.set(preset.group, group);
+}
+const outputNames = { "per-key": "Per-key RGB", zones: "4-zone RGB", white: "White backlight" };
+
 function KeyBloom({ c }: { c: KeyboardController }) {
+  const lighting = c.keyBloomLighting;
+  const active = keyBloomOutputPreset(lighting.preset, c.lightingOutput);
+  const screen = lighting.preset === "screen-sync";
+  const laptopPreset = c.laptopLighting && keyBloomOutputPreset(lighting.preset, c.laptopLighting);
+  const showLaptop = c.selectedDevice === "all" && c.laptopLighting && c.keyboardModel !== "lenovo_loq";
+
+  return (
+    <>
+      <div className="space-y-2">
+        <label htmlFor="keybloom-effect" className="control-label">Lighting effect</label>
+        <select
+          id="keybloom-effect"
+          className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+          value={lighting.preset}
+          onChange={(event) => {
+            const preset = KEYBLOOM_PRESETS.find((item) => item.id === event.target.value);
+            if (!preset) return;
+            c.setKeyBloomLighting({
+              ...lighting,
+              preset: preset.id,
+              color1: preset.colors?.[0] ?? lighting.color1,
+              color2: preset.colors?.[1] ?? lighting.color2,
+            });
+          }}
+        >
+          {Array.from(keyBloomGroups, ([label, presets]) => (
+            <optgroup key={label} label={label}>
+              {presets.map((preset) => <option key={preset.id} value={preset.id}>{preset.label}</option>)}
+            </optgroup>
+          ))}
+        </select>
+        {!screen && (
+          <p className="text-xs text-muted-foreground">
+            {outputNames[c.lightingOutput]}{active ? " · " + active.label : ""}
+            {showLaptop && c.laptopLighting && laptopPreset ? (
+              <span className="block">Laptop · {outputNames[c.laptopLighting]} · {laptopPreset.label}</span>
+            ) : null}
+          </p>
+        )}
+      </div>
+
+      {!screen && c.bridgeStatus.reachable && c.bridgeStatus.keybloomProtocol !== 1 &&
+       c.adapterKind === "native-bridge" && (
+        <p className="mt-3 text-xs text-muted-foreground">Reopen AuraSync with its launcher to update the background bridge.</p>
+      )}
+      {screen ? <KeyBloomScreenControls c={c} /> : active?.pattern !== "off" && (
+        <div className="parameters-grid mt-5">
+          {active?.pattern !== "solid" && !isReactiveKeyBloom(lighting.preset) && (
+            <RangeControl
+              label="Effect speed"
+              value={lighting.speed}
+              min={0.25}
+              max={3}
+              step={0.05}
+              digits={2}
+              unit="×"
+              onChange={(speed) => c.setKeyBloomLighting({ ...lighting, speed })}
+            />
+          )}
+          {c.lightingOutput !== "white" && active?.palette !== "rainbow" && (
+            <div className="flex flex-wrap gap-5">
+              {(["color1", "color2"] as const).slice(0, active?.palette === "blend" ? 2 : 1).map((color, index) => (
+                <label key={color} className="flex items-center gap-2 text-xs text-foreground">
+                  <input
+                    type="color"
+                    className="size-8 cursor-pointer rounded border border-input bg-background p-0.5"
+                    value={lighting[color]}
+                    onChange={(event) => c.setKeyBloomLighting({ ...lighting, [color]: event.target.value })}
+                  />
+                  {index === 0 ? "Primary color" : "Secondary color"}
+                </label>
+              ))}
+            </div>
+          )}
+          {isReactiveKeyBloom(lighting.preset) && (
+            <p className="text-xs text-muted-foreground">Press a key while AuraSync is focused, or click a key in the preview.</p>
+          )}
+        </div>
+      )}
+    </>
+  );
+}
+
+function KeyBloomScreenControls({ c }: { c: KeyboardController }) {
   const p = c.parameters;
   return (
     <>

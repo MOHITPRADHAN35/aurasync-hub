@@ -16,7 +16,7 @@
 ## Features
 
 - **5 Live Lighting Engines**
-  - **KeyBloom Sync:** Shortest-path HSV screen ambilight across 5/7 zones, 2D grid, or 21 columns.
+  - **KeyBloom Sync** adds 28 effects alongside HSV screen mirroring, including Raindrops, Retro Snake, Neon Stream, and Reaction. Choose a preset in **KeyBloom → Lighting effect**, then select **Apply to Hardware**. Choose **Sync all**, **Laptop only**, or **External only** under **Target keyboard**. AuraSync identifies supported keyboards and shows the detected layout and lighting capability. **External only** waits for an external keyboard and leaves the laptop alone. Each device gets per-key, four-zone, or brightness-only output according to its driver. Reactive presets respond to keys pressed while AuraSync has focus and to clicks on the keyboard preview.
   - **Screen Ambilight:** Low-overhead spatial monitor mirroring + system audio beat brightness pump.
   - **Audio Visualizer:** Real-time FFT beat bars, center V-beat, and pulse-all effects across custom palettes.
   - **Text Banner:** Giant per-letter & scrolling LED ticker across key matrices.
@@ -38,7 +38,8 @@
 | Hardware / Profile | VID : PID | Transport | Support |
 | --- | --- | --- | --- |
 | 98% EVision RGB (`evision_98`) | `0x320F:0x5055` | USB HID (EVision V2) | Per-key 106ch RGB + WebHID + Bridge |
-| 75% Tri-Mode RGB (`trimode_75`) | `0x258A:0x010C` | Wired / 2.4G / BT | Per-key matrix + `Del/PgUp/PgDn/End` mapped |
+| 75% Kreo Swarm (`trimode_75`) | `258A:010C` / `3554:FA09` / `3554:FA07` | USB-C / 2.4 GHz / Bluetooth | Per-key lighting over USB-C or an active 2.4 GHz link. Bluetooth supports detection only in AuraSync. |
+| Lenovo Legion Spectrum | 0x048D:0xC197 | Internal HID (ITE 8258) | Per-key KeyBloom effects using the firmware-reported matrix. [Spectrum protocol reference](https://github.com/BartoszCichecki/LenovoLegionToolkit/blob/master/LenovoLegionToolkit.Lib/Native.cs) |
 | Lenovo LOQ / Legion 4-Zone (`lenovo_loq`) | `0x048D:0xC993` | Internal HID (ITE 8295) | 4-Zone RGB + White-Backlit fallback |
 | White-Backlit Laptops | ACPI / EnergyDrv | Internal | Auto-detected luminance mapping |
 | Universal Form Factors | WebHID / JSON | Configurable | `60%`, `65%`, `80% TKL`, `96%`, `100%`, `Split`, `Custom` |

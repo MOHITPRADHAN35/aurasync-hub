@@ -160,8 +160,38 @@ class TestBridgeCalibrationMerge(unittest.TestCase):
             self.assertEqual(b.pick_active_device("all")[0], "trimode_75")
 
 
-class TestBluetoothSwarmSupport(unittest.TestCase):
-    def test_bluetooth_battery_and_live_packet_checksum(self):
+class TestSwarmTransport(unittest.TestCase):
+    def test_receiver_quantization_keeps_bright_and_dim_keys_in_the_same_column_distinct(self):
+        import trimode_matrix as m
+
+        frame = m.encode_wireless_live_frame(
+            {0: (0, 250, 0), 1: (0, 8, 0), 2: (0, 230, 0), 3: (0, 4, 0)}, budget=12
+        )
+        observed = {}
+        offset = 0
+        while offset < len(frame):
+            _, green, _, count = frame[offset:offset + 4]
+            for index in frame[offset + 4:offset + 4 + count]:
+                observed[index] = green
+            offset += 4 + count
+        self.assertEqual(set(observed), {0, 1, 2, 3})
+        self.assertGreater(min(observed[0], observed[2]), 200)
+        self.assertLess(max(observed[1], observed[3]), 20)
+
+    def test_receiver_uses_solid_reports_for_full_uniform_and_black_frames(self):
+        import trimode_matrix as m
+
+        green = (0, 255, 0)
+        complete = dict.fromkeys(m.KEY_ID_TO_SWARM_MATRIX.values(), green)
+        solid = m.build_receiver_lighting_reports(complete)
+        self.assertEqual(len(solid), 1)
+        self.assertEqual(solid[0][4:8], bytes([0x23, *green]))
+        black = m.build_receiver_lighting_reports({0: (0, 0, 0)})
+        self.assertEqual(black[0][4:8], bytes([0x23, 0, 0, 0]))
+        sparse = m.build_receiver_lighting_reports({0: green})
+        self.assertEqual(sparse[0][4:10], bytes([0x15, *green, 1, 0]))
+
+    def test_bluetooth_battery_works_but_lighting_is_unavailable(self):
         import trimode_matrix
         from unittest import mock
 
@@ -199,6 +229,11 @@ class TestBluetoothSwarmSupport(unittest.TestCase):
             self.assertEqual(kb._read_battery_safe(), 85)
 
         writes.clear()
+        with self.assertRaisesRegex(OSError, "Switch to USB or 2.4 GHz"):
+            kb.send_matrix_rgb({0: (140, 0, 255)})
+        self.assertEqual(writes, [])
+
+        kb.transport = "2.4g"
         with mock.patch("trimode_matrix.time.sleep"):
             kb.send_matrix_rgb({0: (140, 0, 255), 12: (0, 120, 255)})
         self.assertGreaterEqual(len(writes), 1)
@@ -208,12 +243,86 @@ class TestBluetoothSwarmSupport(unittest.TestCase):
             self.assertEqual(pkt[1], trimode_matrix.CMD_LIVE)
             self.assertEqual(pkt[19], sum(pkt[:19]) & 0xFF)
 
-        # Simulate Windows BLE HOGP raising OSError('read error') on _drain_input after writes succeed
+        # An input-drain error after the packet writes doesn't interrupt the output.
         with mock.patch.object(kb.dev, "read", side_effect=OSError("read error")), mock.patch(
             "trimode_matrix.time.sleep"
         ):
             kb._last_live = 0.0
             kb.send_matrix_rgb({0: (255, 0, 128), 12: (0, 220, 255)})
+
+    def test_idle_receiver_never_takes_priority_over_an_active_transport(self):
+        import trimode_matrix as m
+
+        wired = {"usage_page": m.SWARM_WIRED_USAGE_PAGE, "path": b"usb"}
+        receiver = {"usage_page": m.SWARM_WIRELESS_USAGE_PAGE, "path": b"receiver"}
+        bluetooth = {"usage_page": m.SWARM_WIRELESS_USAGE_PAGE, "path": b"bluetooth"}
+        available = {m.SWARM_WIRED_PID: [wired], m.SWARM_24G_PID: [receiver], m.SWARM_BT_PID: [bluetooth]}
+        with (
+            patch.object(m.hid, "enumerate", side_effect=lambda _vid, pid: available.get(pid, [])),
+            patch.object(m, "_get_feature_report_len", return_value=m.WIRED_REPORT_LEN),
+            patch.object(m, "_probe_wireless_alive") as probe,
+        ):
+            self.assertEqual(m.find_swarm_device()[0], "wired")
+            probe.assert_not_called()
+            del available[m.SWARM_WIRED_PID]
+            probe.return_value = False
+            self.assertEqual(m.find_swarm_device()[0], "bluetooth")
+            del available[m.SWARM_BT_PID]
+            self.assertIsNone(m.find_swarm_device())
+            probe.reset_mock()
+            self.assertEqual(m.find_swarm_device(active_receiver_path=b"receiver")[0], "2.4g")
+            probe.assert_not_called()
+            probe.return_value = True
+            self.assertEqual(m.find_swarm_device()[0], "2.4g")
+
+    def test_active_receiver_tolerates_a_single_missed_scan_and_refreshes_static_frames(self):
+        b = aurasync_bridge_server
+        ctrl = b.AuraSyncBridgeController()
+        kb = b.TriMode75Keyboard()
+        kb.transport = "2.4g"
+        kb.path = b"receiver"
+        kb.send_matrix_rgb = Mock()
+        ctrl.kb, ctrl.device_model, ctrl.transport = kb, "trimode_75", kb.transport
+        ctrl.preferred_device = "external"
+        now = ctrl._last_target_probe
+        tag = (ctrl.generation, ctrl.preferred_device, kb)
+        ctrl._target_probe_result = (tag, None)
+        self.assertFalse(ctrl._lighting_target_changed(now))
+        ctrl._target_probe_result = (tag, ("trimode_75", "2.4g", 0x3554, 0xFA09))
+        self.assertFalse(ctrl._lighting_target_changed(now))
+        ctrl._target_probe_result = (tag, None)
+        self.assertFalse(ctrl._lighting_target_changed(now))
+        stop = threading.Event()
+        ctrl._send_swarm_scaled(kb, {0: (255, 0, 0)}, 100, 0, stop)
+        ctrl._send_swarm_scaled(kb, {0: (255, 0, 0)}, 100, 0, stop)
+        self.assertEqual(kb.send_matrix_rgb.call_count, 2)
+        ctrl._target_probe_result = (tag, None)
+        self.assertTrue(ctrl._lighting_target_changed(now))
+
+    def test_bluetooth_is_detected_but_excluded_from_lighting_targets(self):
+        bridge = aurasync_bridge_server
+        controller = bridge.AuraSyncBridgeController()
+        snapshot = {"hive98": False, "swarm": ("bluetooth", 0x3554, 0xFA07, b"bluetooth"), "loq": (0x048D, 0xC993)}
+        with (
+            patch.object(bridge, "detect_attached_devices", return_value=snapshot),
+            patch.object(controller, "_get_laptop_capability", return_value={}),
+        ):
+            controller.preferred_device = "external"
+            status = controller.get_status()
+            self.assertEqual(status["externalDeviceModel"], "trimode_75")
+            self.assertEqual(status["deviceTransports"]["trimode_75"], "bluetooth")
+            self.assertEqual(bridge.pick_active_device("all")[0], "lenovo_loq")
+            self.assertFalse(status["connected"])
+            with self.assertRaisesRegex(OSError, "Switch to USB or 2.4 GHz"):
+                controller._ensure_kb()
+            controller.kb = bridge.TriMode75Keyboard()
+            controller.kb.vid, controller.kb.pid = 0x258A, 0x010C
+            controller.device_model, controller.transport = "trimode_75", "wired"
+            controller.hardware_confirmed = True
+            controller.keybloom_applied_revision = 7
+            stale = controller.get_status()
+            self.assertFalse(stale["hardwareConfirmed"])
+            self.assertIsNone(stale["keybloomAppliedRevision"])
 
 
 if __name__ == "__main__":

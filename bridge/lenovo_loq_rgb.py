@@ -408,10 +408,10 @@ def _probe_energy_white_backlight():
 
 
 def find_legion_spectrum_device():
-    for d in hid.enumerate(ITE_VID, 0):
-        path = d["path"]
-        if _get_feature_len(path) == 960:
-            return (ITE_VID, int(d.get("product_id", 0)), path)
+    for descriptor in hid.enumerate(ITE_VID, 0xC197):
+        path = descriptor["path"]
+        if descriptor.get("usage_page") == 0xFF89 and _get_feature_len(path) == 960:
+            return (ITE_VID, 0xC197, path)
     return None
 
 
@@ -452,6 +452,7 @@ def detect_laptop_backlight_capability(override: str = "auto") -> dict:
         "override": ov,
         "whiteLevels": white_levels,
         "hasRgb": loq is not None or spec is not None,
+        "hasPerKey": spec is not None,
         "reason": reason,
         "vid": vid,
         "pid": pid,
