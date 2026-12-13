@@ -171,17 +171,18 @@ def sample(pattern, args, t, x, y, pulses, output, reaction_floor=0.04):
     return 0, 0
 
 
-def make_heart_ripple_sampler(contour, pulses, grid_steps):
+def make_heart_ripple_sampler(contour, pulses, grid_steps, duration):
     ring_radius = contour[-1][1]
     extent_x = max(ring_radius, max(x for x, _ in contour))
     extent_y = max(ring_radius, max(abs(y) for _, y in contour))
 
     hearts = []
-    for index, (x, y, age, *stroke) in enumerate(pulses):
-        if not 0 <= age < 1:
+    for index, (x, y, seconds, *stroke) in enumerate(pulses):
+        if not 0 <= seconds < duration:
             continue
+        age = seconds / duration
         opening = smoothstep((age - 0.05) / 0.35)
-        expansion = smoothstep((age - 0.40) / 0.33)
+        expansion = smoothstep((age - 0.375) / 0.355)
         scale = 0.23 + 0.32 * opening + 0.45 * expansion
         morph = smoothstep((age - 0.24) / 0.18)
         segments = []
@@ -197,8 +198,8 @@ def make_heart_ripple_sampler(contour, pulses, grid_steps):
             for (sx, sy), (end_x, end_y) in zip(points, points[1:]):
                 dx, dy = end_x - sx, end_y - sy
                 segments.append((sx, sy, dx, dy, dx * dx + dy * dy))
-        flash = clamp(1 - age / 0.09)
-        outline = clamp((age - 0.025) / 0.12) * clamp((1 - age) / 0.35)
+        flash = 1 - smoothstep(seconds / 0.12)
+        outline = smoothstep((age - 0.025) / 0.12) * smoothstep((1 - age) / 0.35)
         variant = (stroke[0] if stroke else index) % 3
         hearts.append((x, y, age, variant, scale, flash, outline, segments))
     if not hearts:
@@ -227,7 +228,7 @@ def make_heart_ripple_sampler(contour, pulses, grid_steps):
                         projection = clamp((u * dx + v * dy) / length_squared)
                         nearest = min(nearest, (u - projection * dx) ** 2 + (v - projection * dy) ** 2)
                     edge = math.sqrt(nearest) * scale
-                outline_level = outline * max(clamp(1 - edge / 0.68), 0.32 * clamp(1 - edge / 0.98))
+                outline_level = outline * max(smoothstep(1 - edge / 0.68), 0.32 * smoothstep(1 - edge / 0.98))
             strength = max(flash_level, outline_level)
             if strength > 0 and strength >= level:
                 tone = (
@@ -240,7 +241,71 @@ def make_heart_ripple_sampler(contour, pulses, grid_steps):
     return render
 
 
-def make_sampler(params, output, time_seconds, pulses=(), grid_steps=(15, 5), layout=None, *, reaction_floor=0.04):
+def make_wired_heart_sampler(config, pulses, grid_steps, centers, speed):
+    """Render the heart in physical key units, including the lower tip."""
+    max_col, max_row = grid_steps
+    xs = [x for x, _ in centers.values()]
+    left = min(xs) + config["halfWidth"]
+    right = max(xs) - config["halfWidth"]
+    sweeps = config["hueSweeps"]
+    hearts = []
+    for index, (x, y, elapsed, *stroke) in enumerate(pulses):
+        age = elapsed * speed
+        if not 0 <= age < config["durationSeconds"]:
+            continue
+        px, py = x * max_col, y * max_row
+        opening = smoothstep(age / config["openSeconds"])
+        release = smoothstep((age - config["holdUntilSeconds"]) /
+                             (config["durationSeconds"] - config["holdUntilSeconds"]))
+        # Flash at the actual key, then move the contour inward as it opens.
+        cx = px + (max(left, min(right, px)) - px) * opening
+        cy = py + (config["centerY"] - py) * opening
+        size = 0.12 + 0.88 * opening
+        sx, sy = size * (1 + 0.43 * release), size * (1 + 0.16 * release)
+        points = [(u * sx, v * sy) for u, v in config["outline"]]
+        segments = []
+        for (u, v), (ex, ey) in zip(points, points[1:]):
+            dx, dy = ex - u, ey - v
+            segments.append((u, v, dx, dy, 1 / (dx * dx + dy * dy)))
+        base, drift = sweeps[(stroke[0] if stroke else index) % len(sweeps)]
+        radius = 0.45 + 1.1 * smoothstep(age / 0.2)
+        flash = 1 - smoothstep((age - 0.058) / 0.21)
+        hearts.append((px, py, cx, cy, radius, flash, smoothstep(age / 0.16),
+                       1 - release, base + drift * age, segments, config["halfWidth"] * sx))
+
+    def render(x, y):
+        x, y = x * max_col, y * max_row
+        total = peak = red = green = blue = 0.0
+        for px, py, cx, cy, radius, flash, gain, fade, hue, segments, width in hearts:
+            local_x, local_y = abs(x - cx), y - cy
+            glow = flash * math.exp(-0.5 * ((x - px)**2 + (y - py)**2) / radius**2) if flash else 0
+            edge = 0.0
+            if gain and local_x < width + 1.5:
+                nearest = math.inf
+                for u, v, dx, dy, inverse in segments:
+                    a, b = local_x - u, local_y - v
+                    t = clamp((a * dx + b * dy) * inverse)
+                    nearest = min(nearest, (a - t * dx)**2 + (b - t * dy)**2)
+                edge = gain * math.exp(-0.5 * nearest / 0.365**2)
+            strength = max(glow, edge) * fade
+            if strength < 0.5 / 255:
+                continue
+            # Blend overlapping hues without adding their brightness.
+            weight = strength**3
+            r, g, b = colorsys.hsv_to_rgb(fract(hue + 0.007 * (x - cx)), 0.92, 1)
+            red += r * weight
+            green += g * weight
+            blue += b * weight
+            peak = max(peak, strength)
+            total += weight
+        if not total:
+            return BLACK
+        return tuple(round(c * 255 * peak / total) for c in (red, green, blue))
+
+    return render
+
+
+def make_sampler(params, output, time_seconds, pulses=(), grid_steps=(15, 5), layout=None, *, reaction_floor=0.04, wired=False):
     preset = PRESETS[params["lightingPreset"]]
     if output != "per-key":
         preset = PRESETS[preset["zone" if output == "zones" else "white"]]
@@ -261,8 +326,14 @@ def make_sampler(params, output, time_seconds, pulses=(), grid_steps=(15, 5), la
         return x + (center_x - col) / max_col, y + (center_y - row) / max_row
 
     aligned_pulses = tuple((*physical_point(x, y), *event) for x, y, *event in pulses) if centers else pulses
+    if wired and centers and output == "per-key" and "wiredHeart" in preset:
+        wired_render = make_wired_heart_sampler(
+            preset["wiredHeart"], aligned_pulses, grid_steps, centers, params["lightingSpeed"],
+        )
+        return lambda x, y: wired_render(*physical_point(x, y))
+
     heart = (
-        make_heart_ripple_sampler(preset["heartOutline"], aligned_pulses, grid_steps)
+        make_heart_ripple_sampler(preset["heartOutline"], aligned_pulses, grid_steps, preset["heartDuration"])
         if "heartOutline" in preset else None
     )
 

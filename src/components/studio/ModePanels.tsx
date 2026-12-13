@@ -27,6 +27,9 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import {
+  Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue,
+} from "@/components/ui/select";
 import { LIMITS } from "@/lib/effects";
 import { KEYBLOOM_PRESETS, isReactiveKeyBloom, keyBloomOutputPreset } from "@/lib/keyBloomLighting";
 import { exportKeymap, parseKeymap, toKeyDefinitions } from "@/lib/keyboard";
@@ -114,13 +117,11 @@ function KeyBloom({ c }: { c: KeyboardController }) {
   return (
     <>
       <div className="space-y-2">
-        <label htmlFor="keybloom-effect" className="control-label">Lighting effect</label>
-        <select
-          id="keybloom-effect"
-          className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+        <label id="keybloom-effect-label" htmlFor="keybloom-effect" className="control-label">Lighting effect</label>
+        <Select
           value={lighting.preset}
-          onChange={(event) => {
-            const preset = KEYBLOOM_PRESETS.find((item) => item.id === event.target.value);
+          onValueChange={(value) => {
+            const preset = KEYBLOOM_PRESETS.find((item) => item.id === value);
             if (!preset) return;
             c.setKeyBloomLighting({
               ...lighting,
@@ -130,12 +131,27 @@ function KeyBloom({ c }: { c: KeyboardController }) {
             });
           }}
         >
-          {Array.from(keyBloomGroups, ([label, presets]) => (
-            <optgroup key={label} label={label}>
-              {presets.map((preset) => <option key={preset.id} value={preset.id}>{preset.label}</option>)}
-            </optgroup>
-          ))}
-        </select>
+          <SelectTrigger
+            id="keybloom-effect"
+            aria-labelledby="keybloom-effect-label"
+            className="h-10"
+            onKeyDown={(event) => {
+              // Radix restores focus here after selection. Closed-menu typeahead
+              // must not change the effect when the user starts playing it.
+              if (event.key.length === 1 && event.key !== " ") event.preventDefault();
+            }}
+          >
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {Array.from(keyBloomGroups, ([label, presets]) => (
+              <SelectGroup key={label}>
+                <SelectLabel>{label}</SelectLabel>
+                {presets.map((preset) => <SelectItem key={preset.id} value={preset.id}>{preset.label}</SelectItem>)}
+              </SelectGroup>
+            ))}
+          </SelectContent>
+        </Select>
         {!screen && (
           <p className="text-xs text-muted-foreground">
             {outputNames[c.lightingOutput]}{active ? " · " + active.label : ""}

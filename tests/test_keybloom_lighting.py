@@ -184,7 +184,7 @@ class TestKeyBloomLighting(unittest.TestCase):
         self.assertEqual(ctrl.keybloom_pulses[-1][3], 1)
 
         def sampler(age, stroke=0, x=0.5, output="per-key"):
-            return make_sampler(ctrl.params, output, 0, [(x, 0.5, age, stroke)], grid_steps=(20, 12))
+            return make_sampler(ctrl.params, output, 0, [(x, 0.5, age * 1.55, stroke)], grid_steps=(20, 12))
 
         def level(age, dx, dy):
             return max(sampler(age)(0.5 + dx / 20, 0.5 + dy / 12))
@@ -246,11 +246,79 @@ class TestKeyBloomLighting(unittest.TestCase):
         self.assertEqual(key_usage(0x4B, 0, 0x64), 0x5C)  # Keypad 4
         self.assertEqual(key_usage(0x4B, 2, 0x25), 0x50)  # Left arrow
 
+    def test_rapid_taps_on_the_same_key_each_schedule_a_heart(self):
+        ctrl = bridge.AuraSyncBridgeController()
+        ctrl.mode = "keybloom"
+        ctrl.params = bridge._sanitize_params("keybloom", {"lightingPreset": "spectrum-heart-ripple"})
+        with patch.object(bridge.time, "monotonic", return_value=10):
+            for _ in range(20):
+                ctrl.keybloom_pulse(0.4, 0.6)
+            ctrl.keybloom_pulse(0.5, 0.6)
+        pulses = list(ctrl.keybloom_pulses)
+        self.assertEqual(len(pulses), 21)
+        for index, pulse in enumerate(pulses[:-1]):
+            self.assertAlmostEqual(pulse[2], 10 + 0.14 * index)
+        self.assertEqual(pulses[-1][2], 10)
+
+    def test_wired_heart_tip_speed_and_overlap(self):
+        from keybloom_lighting import KEY_INPUT_POINTS
+        points = KEY_INPUT_POINTS["trimode_75"]
+        h, v, m, space = (points[usage] for usage in (11, 25, 16, 44))
+
+        def frame(age, speed=1, strokes=(0,), key=h):
+            params = bridge._sanitize_params("keybloom", {
+                "lightingPreset": "spectrum-heart-ripple", "lightingSpeed": speed,
+            })
+            return make_sampler(params, "per-key", 0, [(*key, age, i) for i in strokes],
+                                layout="trimode_75", wired=True)
+
+        self.assertEqual(max(frame(0)(*h)), 255)
+        hold = frame(0.39)
+        self.assertGreater(min(max(hold(*v)), max(hold(*m))), 210)
+        self.assertGreater(max(hold(*space)), 100)
+        self.assertLess(max(hold(*h)), 10)
+        self.assertEqual(hold(*v), frame(1.56, speed=0.25)(*v))
+        self.assertEqual(hold(*v), frame(0.13, speed=3)(*v))
+        self.assertTrue(all(frame(0.845)(*point) == (0, 0, 0) for point in points.values()))
+        blend = frame(0.39, strokes=(0, 1))(*v)
+        self.assertEqual(blend, frame(0.39, strokes=(1, 0))(*v))
+        self.assertNotIn(blend, (hold(*v), frame(0.39, strokes=(1,))(*v)))
+        self.assertEqual(len({frame(0, strokes=(i,))(*h) for i in range(12)}), 12)
+        for usage in (41, 79):  # Esc and right arrow
+            edge = points[usage]
+            self.assertEqual(max(frame(0, key=edge)(*edge)), 255)
+            shifted = frame(0.39, key=edge)
+            self.assertGreater(sum(max(shifted(*p)) > 100 for p in points.values()), 12)
+
+    def test_heart_transport_selection_and_slow_pulse_lifetime(self):
+        for transport in ("wired", "2.4g", "bluetooth", None):
+            for age in (0.39, 1.56):
+                with self.subTest(transport=transport, age=age):
+                    ctrl = bridge.AuraSyncBridgeController()
+                    ctrl.kb = bridge.TriMode75Keyboard()
+                    ctrl.kb.transport = transport
+                    ctrl.params = bridge._sanitize_params("keybloom", {
+                        "lightingPreset": "spectrum-heart-ripple", "lightingSpeed": 0.25,
+                    })
+                    ctrl.keybloom_pulses.append((0.4, 0.6, 10 - age, 0))
+                    stop = threading.Event()
+                    ctrl._lighting_target_changed = Mock(return_value=False)
+                    ctrl._emit_spatial = Mock(side_effect=lambda *args, **kwargs: stop.set())
+                    ctrl.custom_wake.wait = Mock()
+                    with patch.object(bridge.time, "monotonic", return_value=10):
+                        ctrl._loop_keybloom_lighting(ctrl.kb, 0, stop)
+                    actual = ctrl._emit_spatial.call_args.args[1]
+                    pulses = [(0.4, 0.6, age, 0)] if age < PRESETS["spectrum-heart-ripple"]["heartDuration"] or transport == "wired" else []
+                    expected = make_sampler(ctrl.params, "per-key", 0, pulses,
+                                            layout="trimode_75", wired=transport == "wired")
+                    for r, c in bridge.SWARM_KEY_GRID.values():
+                        self.assertEqual(actual(r, c), expected(c / 15, r / 5))
+
     def test_kreo_heart_uses_staggered_physical_centers(self):
         from keybloom_lighting import KEY_CENTERS
 
         params = bridge._sanitize_params("keybloom", {"lightingPreset": "spectrum-heart-ripple"})
-        render = make_sampler(params, "per-key", 0, [(5 / 15, 2 / 5, 0.42, 0)], layout="trimode_75")
+        render = make_sampler(params, "per-key", 0, [(5 / 15, 2 / 5, 0.42 * 1.55, 0)], layout="trimode_75")
         centers = KEY_CENTERS["trimode_75"]
         center_x = centers[(2, 5)][0]
         for row in range(5):

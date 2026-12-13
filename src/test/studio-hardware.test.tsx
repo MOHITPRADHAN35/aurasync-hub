@@ -12,13 +12,14 @@ import {
 import { EVISION_98_KEYS, TRIMODE_75_KEYS } from "../lib/keyboardLayout";
 import { KEYBLOOM_PRESETS } from "../lib/keyBloomLighting";
 import { KeyboardPreview } from "../components/studio/KeyboardPreview";
+import { ModePanel } from "../components/studio/ModePanels";
 import { ColorPicker } from "../components/studio/ColorPicker";
 import { CalibrationDialog } from "../components/studio/CalibrationDialog";
 import { WebControllerDrawer } from "../components/studio/WebControllerDrawer";
 import { StartupSplash } from "../components/studio/StartupSplash";
 import { sendCustomKeysToBridge, sendModeToBridge, setLaptopCapabilityOverride } from "../lib/hardwareBridge";
 
-function mountControllerHook(autoApplyStartup = false) {
+function mountControllerHook(autoApplyStartup = false, showModePanel = false) {
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -26,7 +27,7 @@ function mountControllerHook(autoApplyStartup = false) {
 
   function Harness() {
     latest = useKeyboardController({ autoApplyStartup });
-    return null;
+    return showModePanel ? <ModePanel controller={latest} /> : null;
   }
 
   act(() => {
@@ -53,6 +54,31 @@ describe("Hardware Adapter, Disconnection, Reconnection, Sync & Profile Persiste
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it("keeps Heart Ripple selected when H is pressed on the closed effect dropdown", async () => {
+    vi.stubGlobal("ResizeObserver", class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    });
+    const ctrl = mountControllerHook(false, true);
+    try {
+      await act(async () => ctrl.current.setKeyBloomLighting({
+        ...ctrl.current.keyBloomLighting,
+        preset: "spectrum-heart-ripple",
+      }));
+      const trigger = document.getElementById("keybloom-effect")!;
+      trigger.focus();
+      const key = new KeyboardEvent("keydown", { key: "h", code: "KeyH", bubbles: true, cancelable: true });
+      act(() => { trigger.dispatchEvent(key); });
+      expect(key.defaultPrevented).toBe(true);
+      expect(trigger.textContent).toContain("Heart Ripple");
+      expect(ctrl.current.keyBloomLighting.preset).toBe("spectrum-heart-ripple");
+    } finally {
+      ctrl.unmount();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("publishes animated preview frames without re-rendering the studio controller", async () => {

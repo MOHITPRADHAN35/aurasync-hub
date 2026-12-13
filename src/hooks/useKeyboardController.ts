@@ -68,6 +68,7 @@ import {
   keyBloomKeyPoint,
   KEYBLOOM_STROKE_COLORS,
   readKeyBloomLighting,
+  queueKeyBloomPulse,
   type KeyBloomLighting,
   type LightingOutput,
 } from "../lib/keyBloomLighting";
@@ -563,6 +564,13 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
       ? pairedMatch?.model !== "lenovo_loq" && (!detectedExternal || pairedMatch?.model === detectedExternal)
       : pairedMatch?.model === "lenovo_loq");
   const directKeyBloom = useKeyBloomPreset && useDirectHardware;
+  // Direct USB must use the paired device, even if a separate receiver is present.
+  const wiredKeyBloom = directKeyBloom
+    ? (paired?.vendorId === 0x258a && paired.productId === 0x010c) ||
+      (paired?.vendorId === 0x320f && paired.productId === 0x5055)
+    : (keyboardModel === "trimode_75" || keyboardModel === "evision_98") &&
+      (bridgeStatus.deviceTransports?.[keyboardModel] ??
+        (bridgeStatus.deviceModel === keyboardModel ? bridgeStatus.transport : undefined)) === "wired";
   const reactiveKeyBloom = useKeyBloomPreset && isReactiveKeyBloom(keyBloomLighting.preset);
 
   useEffect(() => {
@@ -578,7 +586,9 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
       if (source === "keyboard" && backgroundKeyBloom) return;
       const pulse = { ...keyBloomKeyPoint(key, activeKeys), stroke: nextLightingStroke.current };
       nextLightingStroke.current = (pulse.stroke + 1) % KEYBLOOM_STROKE_COLORS;
-      lightingPulses.current = [...lightingPulses.current.slice(-11), { ...pulse, when: now }];
+      lightingPulses.current = queueKeyBloomPulse(
+        keyBloomLighting.preset, lightingPulses.current, pulse, now, wiredKeyBloom, keyBloomLighting.speed,
+      );
       if (liveSync && bridgeStatus.reachable && !directKeyBloom) {
         void sendKeyBloomPulse(bridgeUrl, backgroundKeyBloom
           ? { x: pulse.x, y: pulse.y, source, deviceModel: bridgeTarget }
@@ -590,7 +600,7 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
         { x: key.x + key.width / 2, y: key.y + (key.height ?? 1) / 2, timeSec: now, color },
       ];
     }
-  }, [activeKeys, backgroundKeyBloom, bridgeStatus.reachable, bridgeTarget, bridgeUrl, directKeyBloom, liveSync, mode, paused, reactiveKeyBloom]);
+  }, [activeKeys, backgroundKeyBloom, bridgeStatus.reachable, bridgeTarget, bridgeUrl, directKeyBloom, keyBloomLighting.preset, keyBloomLighting.speed, liveSync, mode, paused, reactiveKeyBloom, wiredKeyBloom]);
 
   useEffect(() => {
     if (!reactiveKeyBloom || paused) return;
@@ -690,6 +700,7 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
         nextFrame = generateKeyBloomLightingFrame(
           keyBloomLighting, lightingOutput, t, brightness, activeKeys,
           lightingPulses.current.map(({ when, ...pulse }) => ({ ...pulse, age: absSec - when })),
+          wiredKeyBloom,
         );
         const device = directKeyBloom && liveSync ? webHidRef.current : null;
         const writes = pendingWrites.current;
@@ -771,6 +782,7 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
     lightingOutput,
     useKeyBloomPreset,
     directKeyBloom,
+    wiredKeyBloom,
     useDirectHardware,
     bridgeStatus.keybloomProtocol,
     ambilight,

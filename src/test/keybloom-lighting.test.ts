@@ -116,7 +116,7 @@ describe("KeyBloom lighting", () => {
     const lighting = readKeyBloomLighting({ preset: "spectrum-heart-ripple" });
     const grid = { maxCol: 20, maxRow: 12 };
     const render = (age: number, stroke = 0, x = 0.5, y = 0.5) =>
-      createKeyBloomSampler(lighting, "per-key", 0, 100, [{ x, y, age, stroke }], grid);
+      createKeyBloomSampler(lighting, "per-key", 0, 100, [{ x, y, age: age * 1.55, stroke }], grid);
     const strength = (hex: string) => Math.max(
       parseInt(hex.slice(1, 3), 16), parseInt(hex.slice(3, 5), 16), parseInt(hex.slice(5, 7), 16),
     );
@@ -157,6 +157,28 @@ describe("KeyBloom lighting", () => {
     expect(white(0.5, 0.5)).toBe("#ffffff");
   });
 
+  it("uses the compact, speed-scaled heart only on wired per-key output", () => {
+    const lighting = readKeyBloomLighting({ preset: "spectrum-heart-ripple" });
+    const keys = TRIMODE_75_KEYS;
+    const frame = (age: number, speed = 1, wired = true, strokes = [0]) =>
+      generateKeyBloomLightingFrame({ ...lighting, speed }, "per-key", 0, 100, keys,
+        strokes.map(stroke => ({ x: 0.4, y: 0.6, age, stroke })), wired);
+    const level = (usage: number, colors: Record<number, string>) => {
+      const key = keys.find(k => k.hidUsage === usage)!;
+      const rgb = parseInt(colors[key.id]!.slice(1), 16);
+      return Math.max(rgb >> 16, (rgb >> 8) & 255, rgb & 255);
+    };
+    const hold = frame(0.39);
+    expect(level(25, hold)).toBeGreaterThan(210); // V
+    expect(level(16, hold)).toBeGreaterThan(210); // M
+    expect(level(44, hold)).toBeGreaterThan(100); // Lower tip at Space
+    expect(level(44, frame(0.39, 1, false))).toBeGreaterThan(50);
+    expect(frame(1.56, 0.25)).toEqual(hold);
+    expect(frame(0.13, 3)).toEqual(hold);
+    expect(frame(0.39, 1, true, [0, 1])).toEqual(frame(0.39, 1, true, [1, 0]));
+    expect(Object.values(frame(0.845)).every(color => color === "#000000")).toBe(true);
+  });
+
   it("keeps the heart upright over staggered physical key centers", () => {
     const lighting = readKeyBloomLighting({ preset: "spectrum-heart-ripple" });
     const keyCenterX = (key: (typeof TRIMODE_75_KEYS)[number]) => key.x + key.width / 2;
@@ -171,7 +193,7 @@ describe("KeyBloom lighting", () => {
     }
 
     const frame = generateKeyBloomLightingFrame(lighting, "per-key", 0, 100, TRIMODE_75_KEYS, [
-      { x: 5 / 15, y: 2 / 5, age: 0.42, stroke: 0 },
+      { x: 5 / 15, y: 2 / 5, age: 0.42 * 1.55, stroke: 0 },
     ]);
     const centerX = 6;
     for (const row of [0, 1, 2, 3, 4]) {

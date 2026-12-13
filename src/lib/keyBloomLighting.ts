@@ -73,6 +73,7 @@ type LightingGrid = { maxCol: number; maxRow: number };
 
 function createHeartRippleSampler(
   contour: readonly (readonly number[])[],
+  duration: number,
   pulses: readonly LightingPulse[],
   { maxCol, maxRow }: LightingGrid,
 ): (x: number, y: number) => [tone: number, level: number] {
@@ -80,10 +81,11 @@ function createHeartRippleSampler(
   const extentX = Math.max(ringRadius, ...contour.map(([x = 0]) => x));
   const extentY = Math.max(ringRadius, ...contour.map(([, y = 0]) => Math.abs(y)));
 
-  const hearts = pulses.flatMap(({ x, y, age, stroke }, index) => {
-    if (age < 0 || age >= 1) return [];
+  const hearts = pulses.flatMap(({ x, y, age: seconds, stroke }, index) => {
+    if (seconds < 0 || seconds >= duration) return [];
+    const age = seconds / duration;
     const opening = smoothstep((age - 0.05) / 0.35);
-    const expansion = smoothstep((age - 0.40) / 0.33);
+    const expansion = smoothstep((age - 0.375) / 0.355);
     const scale = 0.23 + 0.32 * opening + 0.45 * expansion;
     const morph = smoothstep((age - 0.24) / 0.18);
     // Interpolate the growing ring into the heart's right half. The pressed key stays at the origin.
@@ -103,8 +105,8 @@ function createHeartRippleSampler(
     return [{
       x, y, age, variant: (stroke ?? index) % 3, scale, segments,
       radius: ringRadius * scale,
-      flash: clamp(1 - age / 0.09),
-      outline: clamp((age - 0.025) / 0.12) * clamp((1 - age) / 0.35),
+      flash: 1 - smoothstep(seconds / 0.12),
+      outline: smoothstep((age - 0.025) / 0.12) * smoothstep((1 - age) / 0.35),
     }];
   });
   if (!hearts.length) return () => [0, 0];
@@ -134,7 +136,7 @@ function createHeartRippleSampler(
           }
           edge = Math.sqrt(nearest) * heart.scale;
         }
-        outline = heart.outline * Math.max(clamp(1 - edge / 0.68), 0.32 * clamp(1 - edge / 0.98));
+        outline = heart.outline * Math.max(smoothstep(1 - edge / 0.68), 0.32 * smoothstep(1 - edge / 0.98));
       }
       const strength = Math.max(flash, outline);
       if (strength > 0 && strength >= level) {
@@ -335,7 +337,9 @@ export function createKeyBloomSampler(
   const toHex = (value: number) => Math.round(value).toString(16).padStart(2, "0");
   const scale = clamp(brightness / 100);
   const t = elapsed * lighting.speed;
-  const heart = preset.heartOutline && createHeartRippleSampler(preset.heartOutline, pulses, grid);
+  const heart = preset.heartOutline && preset.heartDuration
+    ? createHeartRippleSampler(preset.heartOutline, preset.heartDuration, pulses, grid)
+    : undefined;
   return (x: number, y: number) => {
     const [tone, level] = heart
       ? heart(x, y)
@@ -396,10 +400,109 @@ export function keyBloomKeyForCode(code: string, keys: readonly KeyDef[]) {
   return usage === undefined ? undefined : keys.find((key) => key.hidUsage === usage);
 }
 
+export function queueKeyBloomPulse(
+  presetId: string,
+  queued: Array<Omit<LightingPulse, "age" | "stroke"> & { stroke: number; when: number }>,
+  pulse: Omit<LightingPulse, "age" | "stroke"> & { stroke: number },
+  now: number,
+  wired = false,
+  speed = 1,
+) {
+  const preset = presetsById.get(presetId);
+  const interval = preset?.heartRepeatInterval;
+  if (!interval) return [...queued.slice(-11), { ...pulse, when: now }];
+  const duration = wired && preset.wiredHeart
+    ? preset.wiredHeart.durationSeconds / speed
+    : preset.heartDuration ?? 1;
+  const active = queued.filter(({ when }) => now - when < duration);
+  let when = now;
+  for (const previous of active) {
+    if (previous.x === pulse.x && previous.y === pulse.y) {
+      when = Math.max(when, previous.when + interval);
+    }
+  }
+  active.push({ ...pulse, when });
+  return active;
+}
+
 export function keyBloomKeyPoint(key: KeyDef, keys: readonly KeyDef[]) {
   return {
     x: key.col / Math.max(1, ...keys.map((item) => item.col)),
     y: key.row / Math.max(1, ...keys.map((item) => item.row)),
+  };
+}
+
+type WiredHeart = NonNullable<(typeof catalog)[number]["wiredHeart"]>;
+
+// Match make_wired_heart_sampler in the native bridge. All distances are in key units.
+function createWiredHeartSampler(
+  config: WiredHeart,
+  pulses: readonly LightingPulse[],
+  keys: readonly KeyDef[],
+  { maxCol, maxRow }: LightingGrid,
+  speed: number,
+  brightness: number,
+) {
+  const xs = keys.map(key => key.x + key.width / 2);
+  const left = Math.min(...xs) + config.halfWidth;
+  const right = Math.max(...xs) - config.halfWidth;
+  const scale = clamp(brightness / 100);
+  const hearts = pulses.flatMap(({ x, y, age: elapsed, stroke }, index) => {
+    const age = elapsed * speed;
+    if (age < 0 || age >= config.durationSeconds) return [];
+    const px = x * maxCol, py = y * maxRow;
+    const opening = smoothstep(age / config.openSeconds);
+    const release = smoothstep((age - config.holdUntilSeconds) / (config.durationSeconds - config.holdUntilSeconds));
+    const cx = px + (Math.max(left, Math.min(right, px)) - px) * opening;
+    const cy = py + (config.centerY - py) * opening;
+    const size = 0.12 + 0.88 * opening;
+    const sx = size * (1 + 0.43 * release), sy = size * (1 + 0.16 * release);
+    const points = config.outline.map(([u = 0, v = 0]) => ({ u: u * sx, v: v * sy }));
+    const segments = points.slice(1).map((end, i) => {
+      const { u, v } = points[i]!;
+      const dx = end.u - u, dy = end.v - v;
+      return { u, v, dx, dy, inverse: 1 / (dx * dx + dy * dy) };
+    });
+    const [base = 0, drift = 0] = config.hueSweeps[(stroke ?? index) % config.hueSweeps.length]!;
+    return [{
+      px, py, cx, cy, segments, width: config.halfWidth * sx, hue: base + drift * age,
+      radius: 0.45 + 1.1 * smoothstep(age / 0.2), flash: 1 - smoothstep((age - 0.058) / 0.21),
+      gain: smoothstep(age / 0.16), fade: 1 - release,
+    }];
+  });
+
+  return (nx: number, ny: number) => {
+    const x = nx * maxCol, y = ny * maxRow;
+    let total = 0, peak = 0, red = 0, green = 0, blue = 0;
+    for (const h of hearts) {
+      const localX = Math.abs(x - h.cx), localY = y - h.cy;
+      const glow = h.flash
+        ? h.flash * Math.exp(-0.5 * ((x - h.px) ** 2 + (y - h.py) ** 2) / h.radius ** 2)
+        : 0;
+      let edge = 0;
+      if (h.gain && localX < h.width + 1.5) {
+        let nearest = Infinity;
+        for (const { u, v, dx, dy, inverse } of h.segments) {
+          const a = localX - u, b = localY - v;
+          const t = clamp((a * dx + b * dy) * inverse);
+          nearest = Math.min(nearest, (a - t * dx) ** 2 + (b - t * dy) ** 2);
+        }
+        edge = h.gain * Math.exp(-0.5 * nearest / 0.365 ** 2);
+      }
+      const strength = Math.max(glow, edge) * h.fade;
+      if (strength < 0.5 / 255) continue;
+      const weight = strength ** 3;
+      const [r, g, b] = hueRgb(h.hue + 0.007 * (x - h.cx));
+      red += (0.08 * 255 + 0.92 * r) * weight;
+      green += (0.08 * 255 + 0.92 * g) * weight;
+      blue += (0.08 * 255 + 0.92 * b) * weight;
+      peak = Math.max(peak, strength);
+      total += weight;
+    }
+    if (!total) return BLACK;
+    return "#" + [red, green, blue].map(c =>
+      Math.round(c * peak * scale / total).toString(16).padStart(2, "0")
+    ).join("");
   };
 }
 
@@ -410,6 +513,7 @@ export function generateKeyBloomLightingFrame(
   brightness: number,
   keys: readonly KeyDef[],
   pulses: readonly LightingPulse[] = [],
+  wired = false,
 ) {
   const maxCol = Math.max(1, ...keys.map((key) => key.col));
   const maxRow = Math.max(1, ...keys.map((key) => key.row));
@@ -423,7 +527,12 @@ export function generateKeyBloomLightingFrame(
     const centerY = key ? key.y + (key.height ?? 1) / 2 : row + 0.5;
     return { ...pulse, x: pulse.x + (centerX - col) / maxCol, y: pulse.y + (centerY - row) / maxRow };
   }) : pulses;
-  const render = createKeyBloomSampler(lighting, output, elapsed, brightness, alignedPulses, { maxCol, maxRow });
+  const grid = { maxCol, maxRow };
+  const wiredHeart = wired && usePhysicalCenters && presetsById.get(lighting.preset)?.wiredHeart;
+  const render = wiredHeart
+    ? createWiredHeartSampler(wiredHeart, alignedPulses, keys, grid, lighting.speed, brightness)
+    : createKeyBloomSampler(lighting, output, elapsed, brightness, alignedPulses, grid);
+
   if (output === "white") {
     const color = render(0.5, 0.5);
     return Object.fromEntries(keys.map((key) => [key.id, color]));

@@ -551,7 +551,7 @@ class AuraSyncBridgeController:
         self.brightness = 100
         self.params = {}
         self.custom_keys = {}
-        self.keybloom_pulses = deque(maxlen=12)
+        self.keybloom_pulses = deque()
         self.keybloom_input = None
         self.next_keybloom_stroke = 0
         self.keybloom_started = time.monotonic()
@@ -879,8 +879,8 @@ class AuraSyncBridgeController:
         self.last_preview = preview
 
         sig = None
-        reaction = self.mode == "keybloom" and self.params.get("lightingPreset") == "reaction"
-        if kb.transport == "wired" or reaction:
+        preset = self.params.get("lightingPreset") if self.mode == "keybloom" else None
+        if kb.transport == "wired" or preset == "reaction":
             sig = bytes(b for m in sorted(matrix_colors) for b in (m, *matrix_colors[m]))
             if sig == self.last_sent_buf and (time.time() - self.last_sent_time) < 0.75:
                 return self.hardware_confirmed
@@ -892,7 +892,9 @@ class AuraSyncBridgeController:
             ):
                 return
             try:
-                if reaction and kb.transport == "bluetooth":
+                if kb.transport == "bluetooth" and preset == "spectrum-heart-ripple":
+                    kb.send_matrix_rgb(matrix_colors, fast_heart=True)
+                elif kb.transport == "bluetooth" and preset == "reaction":
                     kb.send_matrix_rgb(matrix_colors, low_latency=True)
                 else:
                     kb.send_matrix_rgb(matrix_colors)
@@ -1288,7 +1290,17 @@ class AuraSyncBridgeController:
     def _store_keybloom_pulse(self, point, stroke=None):
         color_index = self.next_keybloom_stroke if stroke is None else stroke
         self.next_keybloom_stroke = (color_index + 1) % STROKE_COLORS
-        self.keybloom_pulses.append((*point, time.monotonic(), color_index))
+        start = time.monotonic()
+        preset = KEYBLOOM_PRESETS[self.params.get("lightingPreset", "screen-sync")]
+        interval = preset.get("heartRepeatInterval")
+        if interval:
+            # Space taps at the same position so two flashes cannot land in one wireless frame.
+            previous = next((when for x, y, when, _ in reversed(self.keybloom_pulses) if (x, y) == point), None)
+            if previous is not None:
+                start = max(start, previous + interval)
+        elif len(self.keybloom_pulses) >= 12:
+            self.keybloom_pulses.popleft()
+        self.keybloom_pulses.append((*point, start, color_index))
         self.custom_wake.set()
 
     def keybloom_usage(self, usage):
@@ -1684,10 +1696,25 @@ class AuraSyncBridgeController:
                 bright = self.brightness
                 if self.keybloom_input and gen == self.generation:
                     self.keybloom_input.set_enabled(self.kb is not None and self._accepts_keybloom_pulses())
-                pulses = tuple((x, y, now - when, stroke) for x, y, when, stroke in self.keybloom_pulses if now - when < 1)
+                preset = params.get("lightingPreset", "screen-sync")
+                definition = KEYBLOOM_PRESETS[preset]
+                pulse_lifetime = definition.get("heartDuration", 1)
+                wired_heart = "wiredHeart" in definition and (
+                    isinstance(self.kb, Evision98Keyboard)
+                    or (self._is_swarm(self.kb) and self.kb.transport == "wired")
+                )
+                if wired_heart:
+                    pulse_lifetime = max(pulse_lifetime, definition["wiredHeart"]["durationSeconds"] / params["lightingSpeed"])
+                self.keybloom_pulses = deque(
+                    pulse for pulse in self.keybloom_pulses if now - pulse[2] < pulse_lifetime
+                )
+                pulses = tuple(
+                    (x, y, now - when, stroke)
+                    for x, y, when, stroke in self.keybloom_pulses
+                    if when <= now
+                )
                 revision = self.keybloom_revision
                 started = self.keybloom_started
-            preset = params.get("lightingPreset", "screen-sync")
             if preset == "screen-sync" or self._lighting_target_changed(now):
                 return
             if self.kb is None:
@@ -1704,7 +1731,7 @@ class AuraSyncBridgeController:
             reaction_floor = 0 if wireless and preset == "reaction" else 0.04
             full = make_keybloom_sampler(
                 params, "per-key", elapsed, pulses, grid_steps=(cols - 1, 5),
-                layout=layout, reaction_floor=reaction_floor,
+                layout=layout, reaction_floor=reaction_floor, wired=wired_heart,
             )
 
             def laptop_pattern(laptop):
@@ -1727,6 +1754,9 @@ class AuraSyncBridgeController:
                 if gen == self.generation and revision == self.keybloom_revision:
                     self.keybloom_applied_revision = revision if confirmed else None
             interval = 0.10 if wireless else 0.065
+            if heart and wireless and kb.transport == "bluetooth" and pulses:
+                # The Bluetooth driver falls back to its normal cadence after a write failure.
+                interval = 0.05
             self.custom_wake.wait(max(0.0, interval - (time.monotonic() - now)))
 
     def _loop_keybloom(self, kb, sampler, ncols, gen, stop_event):

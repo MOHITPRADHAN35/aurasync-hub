@@ -277,6 +277,27 @@ class TestSwarmTransport(unittest.TestCase):
                 kb.send_matrix_rgb(colors)
             self.assertEqual(kb.dev.write.call_count, 2)
 
+    def test_fast_bluetooth_heart_falls_back_to_normal_packet_spacing_after_error(self):
+        import trimode_matrix as m
+
+        kb = m.TriMode75Keyboard()
+        kb.transport = "bluetooth"
+        kb.dev = Mock()
+        kb.dev.read.return_value = []
+        colors = {index: (255, 0, 128) for index in range(25)}
+        reports = m.build_receiver_lighting_reports(colors)
+        kb.dev.write.side_effect = [-1, *map(len, reports)]
+        with patch.object(m.time, "monotonic", return_value=10), patch.object(m.time, "sleep") as sleep:
+            kb.send_matrix_rgb(colors, fast_heart=True)
+            self.assertEqual(kb._heart_backoff_until, 10 + m.BLUETOOTH_HEART_BACKOFF)
+            sleep.assert_any_call(m.LIVE_GAP)
+            sleep.reset_mock()
+            kb.dev.write.side_effect = None
+            kb.dev.write.return_value = len(reports[0])
+            kb.send_matrix_rgb(colors, fast_heart=True)
+            sleep.assert_any_call(m.LIVE_GAP)
+            self.assertNotIn(m.BLUETOOTH_HEART_PACKET_GAP, [call.args[0] for call in sleep.call_args_list])
+
     def test_idle_receiver_never_takes_priority_over_an_active_transport(self):
         import trimode_matrix as m
 
