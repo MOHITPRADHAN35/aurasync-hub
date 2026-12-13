@@ -534,7 +534,7 @@ describe("Hardware Adapter, Disconnection, Reconnection, Sync & Profile Persiste
   it("shows the calibrated bridge output for the live Lenovo painter", async () => {
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      const data = url.endsWith("/api/preview")
+      const data = new URL(url).pathname === "/api/preview"
         ? { ok: true, mode: "custom", keys: { 0: "#EBE0FF" } }
         : {
             ok: true,

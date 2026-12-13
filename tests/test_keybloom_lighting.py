@@ -97,6 +97,173 @@ class TestKeyBloomLighting(unittest.TestCase):
         self.assertEqual(len(ctrl.keybloom_pulses), 1)
         ctrl._loop_keybloom_lighting(None, 0, threading.Event())
 
+    def test_new_animated_effects_and_legacy_preset_migration(self):
+        self.assertNotIn("heart-ripple", PRESETS)
+        migrated = bridge._sanitize_params("keybloom", {"lightingPreset": "heart-ripple"})
+        self.assertEqual(migrated["lightingPreset"], "color-sparks")
+
+        for preset in ("plasma-blades", "solar-orbit", "meteor-shower"):
+            with self.subTest(preset=preset):
+                params = bridge._sanitize_params("keybloom", {"lightingPreset": preset})
+                initial = make_sampler(params, "per-key", 0)
+                later = make_sampler(params, "per-key", 0.57)
+                points = [(col / 15, row / 5) for col in range(16) for row in range(6)]
+                start = [initial(*point) for point in points]
+                self.assertGreater(len(set(start)), 3)
+                self.assertNotEqual(start, [later(*point) for point in points])
+
+        params = bridge._sanitize_params("keybloom", {"lightingPreset": "solar-orbit"})
+        from_right = make_sampler(params, "per-key", 0)
+        from_left = make_sampler(params, "per-key", 0.5 / 0.31)
+        self.assertEqual(from_right(0.84, 0.5), from_left(0.16, 0.5))
+        self.assertEqual(from_right(0.16, 0.5), from_left(0.84, 0.5))
+        self.assertNotEqual(from_right(0.84, 0.5), from_right(0.16, 0.5))
+
+    def test_removed_double_blades_migrates_to_plasma_blades(self):
+        self.assertNotIn("double-plasma-blades", PRESETS)
+        migrated = bridge._sanitize_params("keybloom", {
+            "lightingPreset": "double-plasma-blades",
+            "lightingColor1": "#00FFFF",
+            "lightingColor2": "#FF9900",
+        })
+        self.assertEqual(migrated["lightingPreset"], "plasma-blades")
+        self.assertEqual((migrated["lightingColor1"], migrated["lightingColor2"]), ("#211EFF", "#FF19B8"))
+
+    def test_plasma_x_scan_has_moving_crossed_complementary_beams(self):
+        params = bridge._sanitize_params("keybloom", {"lightingPreset": "plasma-x-scan"})
+        legacy = bridge._sanitize_params("keybloom", {
+            "lightingPreset": "plasma-scan", "lightingColor1": "#22e7ff", "lightingColor2": "#F519BA",
+        })
+        self.assertEqual(legacy, params)
+        custom = bridge._sanitize_params("keybloom", {"lightingPreset": "plasma-scan", "lightingColor1": "#FCFCFC"})
+        self.assertEqual(custom["lightingColor1"], "#FCFCFC")
+
+        def sample(phase, output="per-key"):
+            return make_sampler(params, output, phase / 0.48)
+
+        blue, amber = (40, 120, 255), (255, 175, 40)
+        center = sample(0.25)
+        self.assertEqual(center(0.29, 0), blue)
+        self.assertEqual(center(0.71, 0), amber)
+        self.assertEqual(center(0.29, 1), amber)
+        self.assertEqual(center(0.71, 1), blue)
+        self.assertEqual(center(0.5, 0.5), (148, 148, 148))
+        self.assertEqual(sample(0)(0, 0), blue)
+        self.assertEqual(sample(0.5)(1, 1), blue)
+        self.assertEqual(sample(1)(0, 0), blue)
+
+        zones = sample(0.25, "zones")
+        left, right = zones(0.375, 0.5), zones(0.625, 0.5)
+        self.assertGreater(left[0] - left[2], 30)
+        self.assertGreater(right[2] - right[0], 30)
+
+    def test_heart_ripple_grows_a_boundary_then_opens_into_a_taller_heart(self):
+        ctrl = bridge.AuraSyncBridgeController()
+        ctrl.mode = "keybloom"
+        ctrl.params = bridge._sanitize_params("keybloom", {"lightingPreset": "spectrum-heart-ripple"})
+        ctrl.keybloom_pulse(0.5, 0.5, 1)
+        self.assertEqual(ctrl.keybloom_pulses[-1][3], 1)
+
+        def sampler(age, stroke=0, x=0.5, output="per-key"):
+            return make_sampler(ctrl.params, output, 0, [(x, 0.5, age, stroke)], grid_steps=(20, 12))
+
+        def level(age, dx, dy):
+            return max(sampler(age)(0.5 + dx / 20, 0.5 + dy / 12))
+
+        self.assertEqual(level(0, 0, 0), 255)
+        self.assertGreater(level(0.1, 1, 0), 100)
+        self.assertEqual(level(0.1, 1, 0), level(0.1, 0, -1))
+        self.assertEqual(level(0.1, 2, 0), 0)
+        self.assertGreater(level(0.23, 2, 0), level(0.23, 1, 0))
+        self.assertEqual(level(0.23, 2, 0), level(0.23, 0, 2))
+
+        self.assertGreater(level(0.42, 2, -2), 150)
+        self.assertEqual(level(0.42, -2, -2), level(0.42, 2, -2))
+        self.assertLess(level(0.42, 0, -2), 40)
+        self.assertGreater(level(0.42, 0, 2), 100)
+        self.assertEqual(level(0.72, 0, 0), 0)
+        self.assertGreater(level(0.72, 3, -4), 100)
+        self.assertEqual(level(0.72, -3, -4), level(0.72, 3, -4))
+        self.assertEqual(level(0.72, 0, -4), 0)
+        self.assertGreater(level(0.72, 0, -2), 100)
+        self.assertGreater(level(0.72, 0, 4), 100)
+        self.assertGreater(level(0.72, 0, 4), 2 * level(0.72, 1, 4))
+        self.assertGreater(level(0.72, 5, -1), 100)
+        self.assertEqual(level(1, 0, 4), 0)
+        self.assertNotEqual(sampler(0.72, 0)(0.5, 0.5 + 4 / 12), sampler(0.72, 1)(0.5, 0.5 + 4 / 12))
+
+        edge = sampler(0.72, x=0)
+        self.assertEqual(max(edge(5 / 20, 0.5 - 1 / 12)), level(0.72, 5, -1))
+        self.assertEqual(edge(0, 0.5), (0, 0, 0))
+
+        self.assertNotEqual(sampler(0, x=0.4, output="zones")(0.375, 0.5), (0, 0, 0))
+        self.assertEqual(sampler(0, x=0.4, output="zones")(0.125, 0.5), (0, 0, 0))
+        self.assertEqual(sampler(0, output="white")(0.5, 0.5), (255, 255, 255))
+
+    def test_background_input_triggers_native_pulses_without_duplicate_browser_events(self):
+        from background_keyboard import key_usage
+
+        ctrl = bridge.AuraSyncBridgeController()
+        ctrl.mode = "keybloom"
+        ctrl.device_model = "trimode_75"
+        ctrl.kb = Mock()
+        ctrl.keybloom_input = Mock(active=True)
+        ctrl.params = bridge._sanitize_params("keybloom", {"lightingPreset": "spectrum-heart-ripple"})
+
+        # H: set-1 make code 0x23. The layout maps it to the third row at column six.
+        ctrl.keybloom_usage(key_usage(0x23, 0, 0x48))
+        self.assertEqual(ctrl.keybloom_pulses[-1][:2], (6 / 15, 3 / 5))
+        ctrl.keybloom_pulse(6 / 15, 3 / 5, source="keyboard")
+        self.assertEqual(len(ctrl.keybloom_pulses), 1)
+        ctrl.keybloom_pulse(0.2, 0.4, source="preview")
+        self.assertEqual([pulse[3] for pulse in ctrl.keybloom_pulses], [0, 1])
+
+        ctrl.paused = True
+        ctrl.keybloom_usage(key_usage(0x23, 0, 0x48))
+        self.assertEqual(len(ctrl.keybloom_pulses), 2)
+        ctrl.reset()
+        ctrl.keybloom_input.set_enabled.assert_called_with(False)
+
+        self.assertEqual(key_usage(0x4B, 0, 0x64), 0x5C)  # Keypad 4
+        self.assertEqual(key_usage(0x4B, 2, 0x25), 0x50)  # Left arrow
+
+    def test_kreo_heart_uses_staggered_physical_centers(self):
+        from keybloom_lighting import KEY_CENTERS
+
+        params = bridge._sanitize_params("keybloom", {"lightingPreset": "spectrum-heart-ripple"})
+        render = make_sampler(params, "per-key", 0, [(5 / 15, 2 / 5, 0.42, 0)], layout="trimode_75")
+        centers = KEY_CENTERS["trimode_75"]
+        center_x = centers[(2, 5)][0]
+        for row in range(5):
+            weights = [(x, render(c / 15, row / 5)[2]) for (r, c), (x, _) in centers.items() if r == row]
+            centroid = sum(x * power for x, power in weights) / sum(power for _, power in weights)
+            self.assertLess(abs(centroid - center_x), 0.2, (row, centroid))
+        self.assertEqual(render(5 / 15, 2 / 5), (0, 0, 0))
+
+    def test_color_sparks_preserves_stroke_colors_and_stays_local(self):
+        ctrl = bridge.AuraSyncBridgeController()
+        ctrl.mode = "keybloom"
+        ctrl.params = bridge._sanitize_params("keybloom", {"lightingPreset": "color-sparks"})
+        ctrl.keybloom_pulse(0.4, 0.6)
+        ctrl.keybloom_pulse(0.4, 0.6)
+        ctrl.keybloom_pulse(0.4, 0.6, 6)
+        self.assertEqual([pulse[3] for pulse in ctrl.keybloom_pulses], [0, 1, 6])
+        with self.assertRaisesRegex(ValueError, "stroke color"):
+            ctrl.keybloom_pulse(0.4, 0.6, 12)
+
+        def render(age, stroke=0, output="per-key"):
+            return make_sampler(ctrl.params, output, 0, [(0.4, 0.6, age, stroke)])
+
+        self.assertEqual(len({render(0, stroke)(0.4, 0.6) for stroke in range(12)}), 12)
+        self.assertNotEqual(render(0)(0.4, 0.6), (0, 0, 0))
+        self.assertEqual(render(0)(0.4, 0.4), (0, 0, 0))
+        self.assertNotEqual(render(0.2)(0.4, 0.4), (0, 0, 0))
+        self.assertEqual(render(0.2)(0.8, 0.4), (0, 0, 0))
+        self.assertEqual(render(1)(0.4, 0.6), (0, 0, 0))
+        self.assertEqual(render(0, 6, "zones")(0.375, 0.5), render(0, 6)(0.4, 0.6))
+        self.assertEqual(render(0, 6, "zones")(0.125, 0.5), (0, 0, 0))
+        self.assertEqual(render(0, output="white")(0.5, 0.5), (255, 255, 255))
+
 
 class TestSpectrumAurora(unittest.TestCase):
     def test_reads_key_matrix_and_streams_without_storing_a_profile(self):

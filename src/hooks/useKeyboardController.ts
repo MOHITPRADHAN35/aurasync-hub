@@ -66,6 +66,7 @@ import {
   isReactiveKeyBloom,
   keyBloomKeyForCode,
   keyBloomKeyPoint,
+  KEYBLOOM_STROKE_COLORS,
   readKeyBloomLighting,
   type KeyBloomLighting,
   type LightingOutput,
@@ -257,7 +258,8 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
   const [selectedKeyIds, setSelectedKeyIds] = useState<Set<number>>(() => new Set());
   const [copiedColors, setCopiedColors] = useState<Record<number, string> | null>(null);
   const pulsesRef = useRef<ReactivePulse[]>([]);
-  const lightingPulses = useRef<Array<{ x: number; y: number; when: number }>>([]);
+  const lightingPulses = useRef<Array<{ x: number; y: number; when: number; stroke: number }>>([]);
+  const nextLightingStroke = useRef(0);
 
   // Local Bridge & Hardware Adapter state
   const [bridgeUrl, setBridgeUrl] = useState("http://127.0.0.1:8765");
@@ -285,10 +287,40 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
 
   const [selectedDevice, setLightingTarget] = useState<LightingTarget>("all");
   const [customPreview, setCustomPreview] = useState(false);
+  const lastPushedSignatureRef = useRef<string>("");
+  const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const editor = useMemo(
+    () => ({ mode, brightness, saturation, paused, keybloom, keyBloomLighting, ambilight, visualizer, banner, rgbEffect, customMap }),
+    [mode, brightness, saturation, paused, keybloom, keyBloomLighting, ambilight, visualizer, banner, rgbEffect, customMap],
+  );
+  const targetEditors = useRef<Partial<Record<LightingTarget, typeof editor>>>({});
+  const viewedEditor = useRef<typeof editor | null>(null);
   const setSelectedDevice = useCallback((device: DevicePreference) => {
-    if (device === "custom") setCustomPreview(true);
-    else setLightingTarget(resolveLightingTarget(device));
-  }, []);
+    if (device === "custom") {
+      setCustomPreview(true);
+      return;
+    }
+    const next = resolveLightingTarget(device);
+    if (next === selectedDevice) return;
+    if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
+    targetEditors.current[selectedDevice] = editor;
+    const saved = targetEditors.current[next];
+    viewedEditor.current = saved ?? editor;
+    lastPushedSignatureRef.current = "";
+    setLightingTarget(next);
+    if (!saved) return;
+    setMode(saved.mode);
+    setBrightness(saved.brightness);
+    setSaturation(saved.saturation);
+    setPaused(saved.paused);
+    setKeybloom(saved.keybloom);
+    setKeyBloomLighting(saved.keyBloomLighting);
+    setAmbilight(saved.ambilight);
+    setVisualizer(saved.visualizer);
+    setBanner(saved.banner);
+    setRgbEffect(saved.rgbEffect);
+    setCustomMap(saved.customMap);
+  }, [editor, selectedDevice]);
   const [preferencesLoaded, setPreferencesLoaded] = useState(false);
 
   useEffect(() => {
@@ -423,11 +455,9 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
     allValidKeyIdsRef.current = merged;
   }, [activeKeys]);
 
-  const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingWrites = useRef(new Set<Promise<void>>());
   const resetting = useRef(false);
   const skipNextAutoSyncRef = useRef(false);
-  const lastPushedSignatureRef = useRef<string>("");
   const startupBridgeRequested = useRef(false);
   const lastPushRequest = useRef(0);
   const modeRef = useRef<StudioMode>(mode);
@@ -441,18 +471,18 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
 
   const refreshBridgeStatus = useCallback(async () => {
     const [status, hidDevs, usbDevs] = await Promise.all([
-      getBridgeStatus(bridgeUrl),
+      getBridgeStatus(bridgeUrl, bridgeTarget),
       listAuthorizedWebHidDevices(),
       listAuthorizedWebUsbDevices(),
     ]);
     setBridgeStatus(status);
     setDetectedDevices([...hidDevs, ...usbDevs]);
     if (status.reachable && status.connected) {
-      const desc = await getBridgeLayout(bridgeUrl);
+      const desc = await getBridgeLayout(bridgeUrl, bridgeTarget);
       if (desc.ok) setBridgeLayout(desc);
     }
     return status;
-  }, [bridgeUrl]);
+  }, [bridgeUrl, bridgeTarget]);
 
   useEffect(() => {
     if (!preferencesLoaded) return;
@@ -541,16 +571,22 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
 
   useEffect(() => {
     lightingPulses.current = [];
+    nextLightingStroke.current = 0;
   }, [keyBloomLighting.preset]);
 
-  const triggerKeyPulse = useCallback((key: KeyDef, color = "#00E5FF") => {
+  const backgroundKeyBloom = liveSync && bridgeStatus.reachable && bridgeStatus.keybloomBackgroundInput && !directKeyBloom;
+  const triggerKeyPulse = useCallback((key: KeyDef, color = "#00E5FF", source: "keyboard" | "preview" = "preview") => {
     if (paused) return;
     const now = performance.now() / 1000;
     if (reactiveKeyBloom) {
-      const point = keyBloomKeyPoint(key, activeKeys);
-      lightingPulses.current = [...lightingPulses.current.slice(-11), { ...point, when: now }];
+      if (source === "keyboard" && backgroundKeyBloom) return;
+      const pulse = { ...keyBloomKeyPoint(key, activeKeys), stroke: nextLightingStroke.current };
+      nextLightingStroke.current = (pulse.stroke + 1) % KEYBLOOM_STROKE_COLORS;
+      lightingPulses.current = [...lightingPulses.current.slice(-11), { ...pulse, when: now }];
       if (liveSync && bridgeStatus.reachable && !directKeyBloom) {
-        void sendKeyBloomPulse(bridgeUrl, point);
+        void sendKeyBloomPulse(bridgeUrl, backgroundKeyBloom
+          ? { x: pulse.x, y: pulse.y, source, deviceModel: bridgeTarget }
+          : { ...pulse, source, deviceModel: bridgeTarget });
       }
     } else if (mode === "effects") {
       pulsesRef.current = [
@@ -558,7 +594,7 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
         { x: key.x + key.width / 2, y: key.y + (key.height ?? 1) / 2, timeSec: now, color },
       ];
     }
-  }, [activeKeys, bridgeStatus.reachable, bridgeUrl, directKeyBloom, liveSync, mode, paused, reactiveKeyBloom]);
+  }, [activeKeys, backgroundKeyBloom, bridgeStatus.reachable, bridgeTarget, bridgeUrl, directKeyBloom, liveSync, mode, paused, reactiveKeyBloom]);
 
   useEffect(() => {
     if (!reactiveKeyBloom || paused) return;
@@ -567,7 +603,7 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
       if (event.target instanceof HTMLElement &&
           (event.target.isContentEditable || event.target.closest("input, textarea, select, [role=dialog]"))) return;
       const key = keyBloomKeyForCode(event.code, activeKeys);
-      if (key) triggerKeyPulse(key);
+      if (key) triggerKeyPulse(key, undefined, "keyboard");
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -605,7 +641,7 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
         keyboardModel === "lenovo_loq" && bridgeStatus.laptopCapability === "white-backlit";
       const poll = async () => {
         if (!active) return;
-        const res = await getBridgePreview(bridgeUrl);
+        const res = await getBridgePreview(bridgeUrl, bridgeTarget);
         const correctTarget = !res.deviceModel || res.deviceModel === keyboardModel;
         const correctPreset = !useKeyBloomPreset || (
           res.keybloomConfirmed && res.keybloomPreset === keyBloomLighting.preset
@@ -656,7 +692,7 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
       if (useKeyBloomPreset) {
         nextFrame = generateKeyBloomLightingFrame(
           keyBloomLighting, lightingOutput, t, brightness, activeKeys,
-          lightingPulses.current.map(({ x, y, when }) => ({ x, y, age: absSec - when })),
+          lightingPulses.current.map(({ when, ...pulse }) => ({ ...pulse, age: absSec - when })),
         );
         const device = directKeyBloom && liveSync ? webHidRef.current : null;
         const writes = pendingWrites.current;
@@ -752,6 +788,7 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
     bridgeStatus.connected,
     bridgeStatus.laptopCapability,
     bridgeStatus.deviceModel,
+    bridgeTarget,
     settings.preferredAdapter,
     bridgeUrl,
     keyboardModel,
@@ -767,6 +804,9 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
         setSyncMessage("Simulation mode (Click Apply to Hardware)");
         return;
       }
+      if (!immediate && viewedEditor.current &&
+          JSON.stringify(viewedEditor.current) === JSON.stringify(editor)) return;
+      viewedEditor.current = null;
       const outputPaused = !immediate && paused;
       if (immediate && (!liveSync || paused)) {
         skipNextAutoSyncRef.current = true;
@@ -777,8 +817,7 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
       const runPush = async () => {
         let request = 0;
         try {
-          const laptopOnly = selectedDevice === "lenovo_loq" ||
-            (selectedDevice === "all" && detectedExternal === "trimode_75" && externalTransport === "bluetooth");
+          const laptopOnly = selectedDevice === "lenovo_loq";
           const modelLabel =
             laptopOnly ? "Laptop" : selectedDevice === "all" ? "Sync all" :
                 detectedExternal === "trimode_75" ? "Kreo Swarm 75%" :
@@ -850,8 +889,8 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
           const res = await sendCustomKeysToBridge(bridgeUrl, keysOut, brightness, bridgeTarget);
           if (!isCurrent()) return;
           if (res.ok && res.hardwareConfirmed) {
-            setSyncMessage(`Hardware Confirmed (${modelLabel})`);
-            pushLog("ack", "Bridge", `Confirmed ${Object.keys(keysOut).length} keys on ${modelLabel}`);
+            setSyncMessage(res.notice ?? `Hardware Confirmed (${modelLabel})`);
+            pushLog("ack", "Bridge", res.notice ?? `Confirmed ${Object.keys(keysOut).length} keys on ${modelLabel}`);
           } else if (res.ok) {
             setSyncMessage(`Bridge Accepted (Pending HID ACK: ${res.error ?? "check hardware"})`);
             pushLog("warn", "Bridge", `Accepted without HID ACK: ${res.error ?? "no hardware handle"}`);
@@ -905,8 +944,8 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
             setSyncMessage(`Lighting sent over 2.4 GHz (${modelLabel})`);
             pushLog("info", "Bridge", `Sent mode=${mode} via the 2.4 GHz receiver`);
           } else if (res.ok && res.hardwareConfirmed) {
-            setSyncMessage(`Hardware Confirmed (${modelLabel})`);
-            pushLog("ack", "Bridge", `Confirmed mode=${mode} on ${modelLabel}`);
+            setSyncMessage(res.notice ?? `Hardware Confirmed (${modelLabel})`);
+            pushLog("ack", "Bridge", res.notice ?? `Confirmed mode=${mode} on ${modelLabel}`);
           } else if (res.ok) {
             setSyncMessage(`Bridge Accepted (Unconfirmed HID: ${res.error ?? "waiting ACK"})`);
             pushLog("warn", "Bridge", `Mode ${mode} queued without ACK: ${res.error ?? "pending"}`);
@@ -914,6 +953,11 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
             setSyncMessage(`Simulation Only (${res.error})`);
             pushLog("error", "Bridge", res.error ?? "Bridge offline");
           }
+        }
+        if (isCurrent() && bridgeTarget === "all") {
+          const shared = { ...editor, paused: outputPaused };
+          targetEditors.current.external = shared;
+          targetEditors.current.lenovo_loq = shared;
         }
         void refreshBridgeStatus();
         } finally {
@@ -942,6 +986,7 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
     [
       liveSync,
       mode,
+      editor,
       bridgeUrl,
       customMap,
       brightness,
@@ -1029,7 +1074,7 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
             await Promise.allSettled([...writes]);
             if (!isCurrent()) return;
             await sendModeToBridge(bridgeUrl, {
-              mode: "off", params: {}, brightness, paused: false,
+              mode: "off", params: {}, brightness, paused: false, deviceModel: "all",
             }, isCurrent);
             if (isCurrent()) void refreshBridgeStatus();
           })();

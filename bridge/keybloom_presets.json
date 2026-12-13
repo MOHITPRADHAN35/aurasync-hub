@@ -314,5 +314,92 @@
     "white": "reaction",
     "motion": [1],
     "colors": ["#B96CFF", "#FFFFFF"]
+  },
+  {
+    "id": "plasma-blades",
+    "label": "Plasma Blades",
+    "group": "Waves",
+    "pattern": "blades",
+    "palette": "blend",
+    "zone": "plasma-blades",
+    "white": "breathing",
+    "motion": [0.36, 5.2, 0.62],
+    "colors": ["#211EFF", "#FF19B8"],
+    "requiresPresetSupport": true
+  },
+  {
+    "id": "plasma-x-scan",
+    "label": "Plasma X Scan",
+    "group": "Waves",
+    "pattern": "plasma-x-scan",
+    "palette": "blend",
+    "zone": "plasma-x-scan",
+    "white": "breathing",
+    "motion": [0.48, 13, 0.42],
+    "colors": ["#2878FF", "#FFAF28"],
+    "requiresPresetSupport": true
+  },
+  {
+    "id": "solar-orbit",
+    "label": "Solar Orbit",
+    "group": "Waves",
+    "pattern": "orbit",
+    "palette": "blend",
+    "zone": "solar-orbit",
+    "white": "breathing",
+    "motion": [0.31],
+    "colors": ["#FF3F00", "#FFE15C"],
+    "requiresPresetSupport": true
+  },
+  {
+    "id": "meteor-shower",
+    "label": "Meteor Shower",
+    "group": "Particles",
+    "pattern": "rain",
+    "palette": "blend",
+    "zone": "neon-stream",
+    "white": "heartbeat",
+    "motion": [0.72, 0.17, 16, 5, 0.58],
+    "colors": ["#7B220C", "#FFAF4B"],
+    "requiresPresetSupport": true
+  },
+  {
+    "id": "color-sparks",
+    "label": "Color Sparks",
+    "group": "Reactive",
+    "pattern": "color-sparks",
+    "palette": "rainbow",
+    "zone": "color-sparks",
+    "white": "color-sparks",
+    "requiresPresetSupport": true
+  },
+  {
+    "id": "spectrum-heart-ripple",
+    "label": "Heart Ripple",
+    "group": "Reactive",
+    "pattern": "spectrum-heart-ripple",
+    "palette": "rainbow",
+    "zone": "color-sparks",
+    "white": "color-sparks",
+    "heartOutline": [
+      [0, -1.47],
+      [0.56, -2.26],
+      [1.04, -3.11],
+      [1.69, -3.82],
+      [2.6, -4.13],
+      [3.55, -3.98],
+      [4.37, -3.47],
+      [4.85, -2.64],
+      [4.88, -1.67],
+      [4.59, -0.75],
+      [4.12, 0.11],
+      [3.54, 0.88],
+      [2.86, 1.59],
+      [2.15, 2.25],
+      [1.44, 2.91],
+      [0.73, 3.54],
+      [0, 4.15]
+    ],
+    "requiresPresetSupport": true
   }
 ]

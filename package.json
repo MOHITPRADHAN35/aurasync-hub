@@ -1,6 +1,6 @@
 {
   "name": "aurasync-hub",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Universal multi-keyboard per-key RGB and laptop backlight controller with hidden USB HID bridge.",
   "license": "MIT",
   "private": true,

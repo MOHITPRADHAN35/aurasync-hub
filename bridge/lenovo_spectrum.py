@@ -27,6 +27,7 @@ class LegionSpectrumKeyboard(LenovoLOQKeyboard):
     def __init__(self, calibration=None):
         super().__init__(calibration=calibration)
         self.points = {}
+        self.grid_steps = (15, 5)
         self.profile = None
         self.streaming = False
         self.last_write = 0.0
@@ -71,8 +72,9 @@ class LegionSpectrumKeyboard(LenovoLOQKeyboard):
             top = min(row for _, row in self.points.values())
             width = max(col for col, _ in self.points.values()) - left
             height = max(row for _, row in self.points.values()) - top
+            self.grid_steps = (max(1, width), max(1, height))
             self.points = {
-                key: ((col - left) / max(1, width), (row - top) / max(1, height))
+                key: ((col - left) / self.grid_steps[0], (row - top) / self.grid_steps[1])
                 for key, (col, row) in self.points.items()
             }
             self.profile = self._query(0xCA)[4]

@@ -75,7 +75,7 @@ export function TargetKeyboardSelect({
           </p>
         )}
         {c.selectedDevice !== "lenovo_loq" && bluetoothOnly && (
-          <p>Use USB or 2.4 GHz for Kreo lighting.</p>
+          <p>Set the Kreo’s mode switch to USB and connect a data cable, or use its 2.4 GHz receiver.</p>
         )}
         {c.selectedDevice !== "external" && (
           <p>Laptop · {c.laptopLighting ? laptopModes[c.laptopLighting] : fallback}</p>

@@ -180,7 +180,11 @@ function KeyBloom({ c }: { c: KeyboardController }) {
             </div>
           )}
           {isReactiveKeyBloom(lighting.preset) && (
-            <p className="text-xs text-muted-foreground">Press a key while AuraSync is focused, or click a key in the preview.</p>
+            <p className="text-xs text-muted-foreground">
+              {c.liveSync && c.adapterKind === "native-bridge" && c.bridgeStatus.keybloomBackgroundInput
+                ? "Press a key in any app, or click a key in the preview."
+                : "Press a key while AuraSync is focused, or click a key in the preview."}
+            </p>
           )}
         </div>
       )}

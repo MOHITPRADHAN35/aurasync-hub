@@ -32,6 +32,7 @@ import subprocess
 import sys
 import threading
 import time
+from urllib.parse import parse_qs, urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import hid
@@ -64,7 +65,9 @@ from screen_sync import (
     Evision98Keyboard,
     apply_color_modulation,
 )
-from keybloom_lighting import PRESETS as KEYBLOOM_PRESETS, make_sampler as make_keybloom_sampler
+from background_keyboard import BackgroundKeyboardInput
+from keybloom_lighting import KEY_INPUT_POINTS, PRESETS as KEYBLOOM_PRESETS, STROKE_COLORS
+from keybloom_lighting import make_sampler as make_keybloom_sampler
 from lenovo_spectrum import LegionSpectrumKeyboard
 from keybloom_engine import (
     adjust_saturation,
@@ -207,11 +210,23 @@ def _sanitize_params(mode, raw_params):
         zm = str(raw_params.get("zoneMode", "21_columns"))
         p["zoneMode"] = zm if zm in ("21_columns", "5_zones", "7_zones", "2d_grid") else "21_columns"
         preset = str(raw_params.get("lightingPreset", "screen-sync"))
+        legacy_scan = preset == "plasma-scan"
+        legacy_double = preset == "double-plasma-blades"
+        if legacy_scan:
+            preset = "plasma-x-scan"
+        elif legacy_double:
+            preset = "plasma-blades"
+        elif preset == "heart-ripple":
+            preset = "color-sparks"
         p["lightingPreset"] = preset if preset in KEYBLOOM_PRESETS else "screen-sync"
         p["lightingSpeed"] = _clamp_float(raw_params.get("lightingSpeed"), 0.25, 3.0, 1.0)
-        for key, default in (("lightingColor1", "#28D6C5"), ("lightingColor2", "#AE52FF")):
+        defaults = (
+            KEYBLOOM_PRESETS[preset]["colors"] if preset == "plasma-x-scan" or legacy_double else ("#28D6C5", "#AE52FF")
+        )
+        for key, default, old_color in zip(("lightingColor1", "lightingColor2"), defaults, ("#22E7FF", "#F519BA")):
             value = raw_params.get(key)
-            p[key] = value if isinstance(value, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", value) else default
+            valid = isinstance(value, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", value)
+            p[key] = value if valid and not legacy_double and not (legacy_scan and value.upper() == old_color) else default
         p["brightnessFactor"] = _clamp_float(raw_params.get("brightnessFactor"), 1.0, 10.0, 5.0)
         p["saturationFactor"] = _clamp_float(raw_params.get("saturationFactor"), 1.0, 8.0, 6.5)
         p["colorChangeThreshold"] = _clamp_float(raw_params.get("colorChangeThreshold"), 0.01, 0.25, 0.04)
@@ -538,6 +553,9 @@ class AuraSyncBridgeController:
         self.params = {}
         self.custom_keys = {}
         self.keybloom_pulses = deque(maxlen=12)
+        self.keybloom_input = None
+        self.next_keybloom_stroke = 0
+        self.keybloom_started = time.monotonic()
         self.keybloom_revision = 0
         self.keybloom_applied_revision = None
         self._last_target_probe = time.monotonic()
@@ -1253,6 +1271,8 @@ class AuraSyncBridgeController:
         return bool(primary_confirmed and mirror_confirmed)
 
     def _stop_worker_locked(self):
+        if self.keybloom_input:
+            self.keybloom_input.set_enabled(False)
         # Stop active worker with its own dedicated Event (never clear it!)
         if self.worker_stop is not None:
             self.worker_stop.set()
@@ -1264,16 +1284,39 @@ class AuraSyncBridgeController:
         self.worker_stop = None
         self.custom_wake.clear()
 
-    def keybloom_pulse(self, x, y):
+    def _accepts_keybloom_pulses(self):
+        preset = KEYBLOOM_PRESETS[self.params.get("lightingPreset", "screen-sync")]
+        return self.mode == "keybloom" and not self.paused and preset["pattern"] in (
+            "reaction", "color-sparks", "spectrum-heart-ripple",
+        )
+
+    def _store_keybloom_pulse(self, point, stroke=None):
+        color_index = self.next_keybloom_stroke if stroke is None else stroke
+        self.next_keybloom_stroke = (color_index + 1) % STROKE_COLORS
+        self.keybloom_pulses.append((*point, time.monotonic(), color_index))
+
+    def keybloom_usage(self, usage):
+        with self.lock:
+            if self.kb is None or not self._accepts_keybloom_pulses():
+                return
+            layout = "evision_98" if self.device_model == "evision_98" else "trimode_75"
+            point = KEY_INPUT_POINTS[layout].get(usage)
+            if point is not None:
+                self._store_keybloom_pulse(point)
+
+    def keybloom_pulse(self, x, y, stroke=None, source=None):
         point = (_clamp_float(x, 0, 1, -1), _clamp_float(y, 0, 1, -1))
         if -1 in point:
             raise ValueError("A pulse needs two normalized coordinates")
+        if stroke is not None and (type(stroke) is not int or not 0 <= stroke < STROKE_COLORS):
+            raise ValueError("Invalid KeyBloom stroke color")
         with self.lock:
-            preset = KEYBLOOM_PRESETS[self.params.get("lightingPreset", "screen-sync")]
-            if self.mode == "keybloom" and not self.paused and preset["pattern"] == "reaction":
-                self.keybloom_pulses.append((*point, time.monotonic()))
+            if source == "keyboard" and self.keybloom_input and self.keybloom_input.active:
+                return
+            if self._accepts_keybloom_pulses():
+                self._store_keybloom_pulse(point, stroke)
 
-    def set_mode(self, mode, params=None, brightness=None, paused=None, preferred_device=None):
+    def set_mode(self, mode, params=None, brightness=None, paused=None, preferred_device=None, started=None):
         if mode not in ALLOWED_MODES:
             raise ValueError("Unsupported mode")
         pref = None
@@ -1290,9 +1333,15 @@ class AuraSyncBridgeController:
                 old_preset = self.params.get("lightingPreset")
                 self.params = _sanitize_params(mode, params)
                 if old_preset != self.params.get("lightingPreset"):
+                    self.keybloom_started = time.monotonic()
                     self.keybloom_pulses.clear()
+                    self.next_keybloom_stroke = 0
             if brightness is not None:
                 self.brightness = _clamp_int(brightness, 0, 100, self.brightness)
+            if started is not None:
+                self.keybloom_started = started
+            elif self.mode != mode or self.paused:
+                self.keybloom_started = time.monotonic()
             new_paused = self.paused if paused is None else bool(paused)
             active_preset = self.params.get("lightingPreset", "screen-sync")
             revision = None
@@ -1467,6 +1516,8 @@ class AuraSyncBridgeController:
                 if cap_info.get("hasRgb") else None
             ),
             "keybloomProtocol": 1,
+            "keybloomPresets": list(KEYBLOOM_PRESETS),
+            "keybloomBackgroundInput": bool(self.keybloom_input and self.keybloom_input.active),
             "keybloomPreset": self.params.get("lightingPreset", "screen-sync") if self.mode == "keybloom" else None,
             "keybloomRevision": self.keybloom_revision,
             "keybloomAppliedRevision": None if stale_swarm else self.keybloom_applied_revision,
@@ -1518,6 +1569,8 @@ class AuraSyncBridgeController:
                 if gen == self.generation:
                     self._close_kb()
             finally:
+                if mode == "keybloom" and gen == self.generation and self.keybloom_input:
+                    self.keybloom_input.set_enabled(False)
                 if sampler:
                     sampler.close()
                 if audio_tracker:
@@ -1627,40 +1680,46 @@ class AuraSyncBridgeController:
         return False
 
     def _loop_keybloom_lighting(self, kb, gen, stop_event):
-        previous = None
-        started = time.monotonic()
         while not stop_event.is_set() and gen == self.generation:
             now = time.monotonic()
             with self.lock:
                 params = dict(self.params)
                 bright = self.brightness
-                pulses = tuple((x, y, now - when) for x, y, when in self.keybloom_pulses if now - when < 1)
+                if self.keybloom_input and gen == self.generation:
+                    self.keybloom_input.set_enabled(self.kb is not None and self._accepts_keybloom_pulses())
+                pulses = tuple((x, y, now - when, stroke) for x, y, when, stroke in self.keybloom_pulses if now - when < 1)
                 revision = self.keybloom_revision
+                started = self.keybloom_started
             preset = params.get("lightingPreset", "screen-sync")
             if preset == "screen-sync" or self._lighting_target_changed(now):
                 return
-            if preset != previous:
-                started, previous = now, preset
             if self.kb is None:
                 raise OSError("Lighting keyboard disconnected")
             kb = self.kb
-            cols = 16 if (self._is_swarm(kb) or self._is_loq(kb)) else 21
-            elapsed = now - started
-            full = make_keybloom_sampler(params, "per-key", elapsed, pulses)
+            is_swarm = self._is_swarm(kb)
+            is_laptop = self._is_loq(kb)
+            cols = 16 if (is_swarm or is_laptop) else 21
+            elapsed = max(0, now - started)
+            heart = preset == "spectrum-heart-ripple"
+            layout = "trimode_75" if is_swarm else None if is_laptop else "evision_98"
+            full = make_keybloom_sampler(params, "per-key", elapsed, pulses, grid_steps=(cols - 1, 5), layout=layout)
             grid = [[full(c / (cols - 1), r / 5) for c in range(cols)] for r in range(6)]
 
             def laptop_pattern(laptop):
                 if isinstance(laptop, LegionSpectrumKeyboard):
-                    return [(0, 0, 0)] * 4, full
+                    if not heart:
+                        return [(0, 0, 0)] * 4, full
+                    spectrum = make_keybloom_sampler(params, "per-key", elapsed, pulses, grid_steps=laptop.grid_steps)
+                    return [(0, 0, 0)] * 4, spectrum
                 if isinstance(laptop, WhiteBacklitLaptopKeyboard):
                     white = make_keybloom_sampler(params, "white", elapsed, pulses)
                     return [white(0.5, 0.5)] * 4, None
                 zones = make_keybloom_sampler(params, "zones", elapsed, pulses)
                 return [zones((z + 0.5) / 4, 0.5) for z in range(4)], None
 
+            unmapped = None if heart else lambda led: full(min(20, led // 8) / 20, (led % 8) / 7)
             confirmed = self._emit_spatial(
-                kb, lambda r, c: grid[r][c], lambda led: full(min(20, led // 8) / 20, (led % 8) / 7),
-                bright, gen, stop_event, laptop_pattern=laptop_pattern,
+                kb, lambda r, c: grid[r][c], unmapped, bright, gen, stop_event, laptop_pattern=laptop_pattern,
             )
             with self.lock:
                 if gen == self.generation and revision == self.keybloom_revision:
@@ -2054,7 +2113,157 @@ class AuraSyncBridgeController:
             stop_event.wait(0.065)
 
 
-CONTROLLER = AuraSyncBridgeController()
+class SharedKeyboardInput:
+    """Track each worker's subscription to the Windows keyboard listener."""
+
+    def __init__(self, background, subscriptions, lock, target):
+        self.background = background
+        self.subscriptions = subscriptions
+        self.lock = lock
+        self.target = target
+
+    @property
+    def active(self):
+        return self.background.active
+
+    def set_enabled(self, enabled):
+        with self.lock:
+            self.subscriptions[self.target] = enabled
+            self.background.set_enabled(any(self.subscriptions.values()))
+
+
+class KeyboardOutputs:
+    """Keep one hardware session and effect worker per keyboard target."""
+
+    def __init__(self):
+        self.laptop = AuraSyncBridgeController()
+        self.external = AuraSyncBridgeController()
+        self.laptop.preferred_device = "lenovo_loq"
+        self.external.preferred_device = "external"
+        self.selected = "auto"
+        self.lock = threading.RLock()
+        self.all_started = None
+
+    def _target(self, preferred):
+        if preferred in ("lenovo_loq", "external", "evision_98", "trimode_75"):
+            return preferred
+        if preferred == "all":
+            return preferred
+        picked = pick_active_device(active_receiver_path=self.external._active_receiver_path())
+        return "lenovo_loq" if picked and picked[0] == "lenovo_loq" else "external"
+
+    def _outputs(self, target):
+        if target == "all":
+            return (("external", self.external), ("lenovo_loq", self.laptop))
+        if target == "lenovo_loq":
+            return ((target, self.laptop),)
+        return ((target, self.external),)
+
+    def _primary(self, target):
+        route = self._target(target)
+        if route == "all":
+            route = self._target("auto")
+        return self._outputs(route)[0][1]
+
+    def _select_for_write(self, preferred_device):
+        preferred = str(preferred_device or "").strip().lower()
+        if preferred in ALLOWED_DEVICE_PREFS:
+            self.selected = preferred
+        return self._target(self.selected)
+
+    def set_mode(self, mode, params=None, brightness=None, paused=None, preferred_device=None):
+        with self.lock:
+            target = self._select_for_write(preferred_device)
+            primary = self._primary(target)
+            started = None
+            if target == "all" and mode == "keybloom":
+                preset = _sanitize_params(mode, params or {}).get("lightingPreset", "screen-sync")
+                if self.all_started is None or any(
+                    output.mode != mode or output.params.get("lightingPreset") != preset
+                    for _, output in self._outputs(target)
+                ):
+                    self.all_started = time.monotonic()
+                started = self.all_started
+            revision = None
+            for route, output in self._outputs(target):
+                applied = output.set_mode(mode, params, brightness, paused, route, started)
+                if output is primary:
+                    revision = applied
+            if target != "all":
+                self.all_started = None
+            return revision
+
+    def set_custom_keys(self, keys, brightness=None, preferred_device=None):
+        with self.lock:
+            target = self._select_for_write(preferred_device)
+            self.all_started = None
+            for route, output in self._outputs(target):
+                output.set_custom_keys(keys, brightness, route)
+
+    def get_status(self, target=None):
+        with self.lock:
+            preferred = target if target in ALLOWED_DEVICE_PREFS else self.selected
+            output = self._primary(preferred)
+            status = output.get_status()
+            status["preferredDevice"] = preferred
+            status["activeDevices"] = [
+                worker.device_model for worker in (self.external, self.laptop)
+                if worker.kb is not None and worker.device_model
+            ]
+            return status
+
+    def preview_output(self, target=None):
+        with self.lock:
+            return self._primary(target if target in ALLOWED_DEVICE_PREFS else self.selected)
+
+    def get_loq_calibration(self):
+        return self.laptop.get_loq_calibration()
+
+    def set_loq_calibration(self, data):
+        return self.laptop.set_loq_calibration(data)
+
+    def get_external_calibration(self):
+        return self.external.get_external_calibration()
+
+    def set_external_calibration(self, data):
+        return self.external.set_external_calibration(data)
+
+    def set_laptop_capability(self, override):
+        with self.lock:
+            result = self.laptop.set_laptop_capability(override)
+            with self.external.lock:
+                self.external.laptop_cap_override = self.laptop.laptop_cap_override
+                self.external._laptop_cap_cache = None
+            return result
+
+    def start_calibration_test(self, target, preferred, color, brightness):
+        output = self.laptop if target == "loq" else self.external
+        return output.start_calibration_test(target, preferred, color, brightness)
+
+    def attach_keyboard_input(self, background):
+        subscriptions = {}
+        lock = threading.Lock()
+        for target, output in self._outputs("all"):
+            output.keybloom_input = SharedKeyboardInput(background, subscriptions, lock, target)
+
+    def keybloom_usage(self, usage):
+        self.external.keybloom_usage(usage)
+        self.laptop.keybloom_usage(usage)
+
+    def keybloom_pulse(self, x, y, stroke=None, source=None, target=None):
+        with self.lock:
+            route = self._target(target if target in ALLOWED_DEVICE_PREFS else self.selected)
+            for _, output in self._outputs(route):
+                output.keybloom_pulse(x, y, stroke, source)
+
+    def reset(self):
+        with self.lock:
+            self.all_started = None
+            self.external.reset()
+            self.laptop.reset()
+
+
+CONTROLLER = KeyboardOutputs()
 atexit.register(CONTROLLER.reset)
 
 
@@ -2118,26 +2327,29 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send_json(403, {"error": "Forbidden origin"})
             return
 
+        target = parse_qs(urlsplit(self.path).query).get("target", [None])[0]
         if self.path.startswith("/api/status"):
-            self._send_json(200, CONTROLLER.get_status(), origin)
+            self._send_json(200, CONTROLLER.get_status(target), origin)
         elif self.path.startswith("/api/loq-calibration"):
             self._send_json(200, {"ok": True, **CONTROLLER.get_loq_calibration()}, origin)
         elif self.path.startswith("/api/external-calibration"):
             self._send_json(200, {"ok": True, **CONTROLLER.get_external_calibration()}, origin)
         elif self.path.startswith("/api/preview"):
+            output = CONTROLLER.preview_output(target)
             self._send_json(200, {
                 "ok": True,
-                "mode": CONTROLLER.mode,
-                "deviceModel": CONTROLLER.device_model,
-                "keybloomPreset": CONTROLLER.params.get("lightingPreset") if CONTROLLER.mode == "keybloom" else None,
+                "mode": output.mode,
+                "deviceModel": output.device_model,
+                "keybloomPreset": output.params.get("lightingPreset") if output.mode == "keybloom" else None,
                 "keybloomConfirmed": (
-                    CONTROLLER.keybloom_applied_revision == CONTROLLER.keybloom_revision
-                    and CONTROLLER.keybloom_applied_revision is not None
+                    output.keybloom_applied_revision == output.keybloom_revision
+                    and output.keybloom_applied_revision is not None
                 ),
-                "keys": CONTROLLER.last_preview,
+                "keys": output.last_preview,
             }, origin)
         elif self.path.startswith("/api/layout"):
-            is_swarm = CONTROLLER.device_model in ("trimode_75", "lenovo_loq")
+            output = CONTROLLER.preview_output(target)
+            is_swarm = output.device_model in ("trimode_75", "lenovo_loq")
             led_map = (
                 {str(k): int(v) for k, v in KEY_ID_TO_SWARM_MATRIX.items()}
                 if is_swarm
@@ -2145,8 +2357,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
             )
             self._send_json(200, {
                 "ok": True,
-                "deviceModel": CONTROLLER.device_model,
-                "ledCount": 122 if CONTROLLER.device_model == "trimode_75" else (4 if CONTROLLER.device_model == "lenovo_loq" else EVISION_BUF_LEDS),
+                "deviceModel": output.device_model,
+                "ledCount": 122 if output.device_model == "trimode_75" else (4 if output.device_model == "lenovo_loq" else EVISION_BUF_LEDS),
                 "keyIdToLed": led_map,
             }, origin)
         else:
@@ -2207,7 +2419,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 CONTROLLER.set_custom_keys(keys, brightness=brightness, preferred_device=preferred_device)
                 self._send_json(200, {"ok": True, **CONTROLLER.get_status()}, origin)
             elif self.path == "/api/keybloom-pulse":
-                CONTROLLER.keybloom_pulse(data.get("x"), data.get("y"))
+                CONTROLLER.keybloom_pulse(data.get("x"), data.get("y"), data.get("stroke"), data.get("source"), data.get("deviceModel"))
                 self._send_json(200, {"ok": True}, origin)
             elif self.path == "/api/calibration-test":
                 CONTROLLER.start_calibration_test(
@@ -2255,6 +2467,9 @@ def main():
 
     port = int(os.environ.get("AURASYNC_BRIDGE_PORT", "8765"))
     server = ThreadingHTTPServer(("127.0.0.1", port), BridgeHandler)
+    background_input = BackgroundKeyboardInput(CONTROLLER.keybloom_usage)
+    CONTROLLER.attach_keyboard_input(background_input)
+    background_input.start()
 
     def _sig_handler(sig, frame):
         CONTROLLER.reset()
@@ -2277,6 +2492,7 @@ def main():
         pass
     finally:
         CONTROLLER.reset()
+        background_input.close()
         server.server_close()
         print("\n[+] Bridge stopped and keyboard restored.")
 

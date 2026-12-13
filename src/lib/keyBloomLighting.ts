@@ -3,7 +3,8 @@ import { getKeyZoneIndex, type KeyDef } from "./keyboardLayout";
 
 export const KEYBLOOM_PRESETS = catalog;
 export type LightingOutput = "per-key" | "zones" | "white";
-export type LightingPulse = { x: number; y: number; age: number };
+export type LightingPulse = { x: number; y: number; age: number; stroke?: number };
+export const KEYBLOOM_STROKE_COLORS = 12;
 export type KeyBloomLighting = {
   preset: string;
   speed: number;
@@ -21,6 +22,10 @@ export const DEFAULT_KEYBLOOM_LIGHTING: KeyBloomLighting = {
 const presetsById = new Map(catalog.map((preset) => [preset.id, preset]));
 const BLACK = "#000000";
 const clamp = (n: number) => Math.max(0, Math.min(1, n));
+function smoothstep(n: number) {
+  const x = clamp(n);
+  return x * x * (3 - 2 * x);
+}
 const fract = (n: number) => n - Math.floor(n);
 const wave = (n: number) => (1 + Math.sin(n * Math.PI * 2)) / 2;
 const noise = (x: number, y: number, salt: number) =>
@@ -31,12 +36,23 @@ export function readKeyBloomLighting(value: unknown): KeyBloomLighting {
   const { preset, speed, color1, color2 } = value as Partial<KeyBloomLighting>;
   const color = (hex: unknown, fallback: string) =>
     typeof hex === "string" && /^#[0-9a-f]{6}$/i.test(hex) ? hex : fallback;
+  const legacyScan = preset === "plasma-scan";
+  const legacyDouble = preset === "double-plasma-blades";
+  let nextPreset = preset;
+  if (legacyScan) nextPreset = "plasma-x-scan";
+  else if (legacyDouble) nextPreset = "plasma-blades";
+  else if (preset === "heart-ripple") nextPreset = "color-sparks";
+  const defaultColors = typeof nextPreset === "string" && (nextPreset === "plasma-x-scan" || legacyDouble)
+    ? presetsById.get(nextPreset)?.colors
+    : undefined;
+  const primary = legacyDouble || (legacyScan && color(color1, "").toUpperCase() === "#22E7FF") ? undefined : color1;
+  const secondary = legacyDouble || (legacyScan && color(color2, "").toUpperCase() === "#F519BA") ? undefined : color2;
   return {
-    preset: typeof preset === "string" && presetsById.has(preset) ? preset : "screen-sync",
+    preset: typeof nextPreset === "string" && presetsById.has(nextPreset) ? nextPreset : "screen-sync",
     speed:
       typeof speed === "number" && Number.isFinite(speed) ? Math.max(0.25, Math.min(3, speed)) : 1,
-    color1: color(color1, DEFAULT_KEYBLOOM_LIGHTING.color1),
-    color2: color(color2, DEFAULT_KEYBLOOM_LIGHTING.color2),
+    color1: color(primary, defaultColors?.[0] ?? DEFAULT_KEYBLOOM_LIGHTING.color1),
+    color2: color(secondary, defaultColors?.[1] ?? DEFAULT_KEYBLOOM_LIGHTING.color2),
   };
 }
 
@@ -49,7 +65,87 @@ export function keyBloomOutputPreset(preset: string, output: LightingOutput) {
 }
 
 export function isReactiveKeyBloom(preset: string) {
-  return presetsById.get(preset)?.pattern === "reaction";
+  const pattern = presetsById.get(preset)?.pattern;
+  return pattern === "reaction" || pattern === "color-sparks" || pattern === "spectrum-heart-ripple";
+}
+
+type LightingGrid = { maxCol: number; maxRow: number };
+
+function createHeartRippleSampler(
+  contour: readonly (readonly number[])[],
+  pulses: readonly LightingPulse[],
+  { maxCol, maxRow }: LightingGrid,
+): (x: number, y: number) => [tone: number, level: number] {
+  const ringRadius = contour.at(-1)?.[1] ?? 4.15;
+  const extentX = Math.max(ringRadius, ...contour.map(([x = 0]) => x));
+  const extentY = Math.max(ringRadius, ...contour.map(([, y = 0]) => Math.abs(y)));
+
+  const hearts = pulses.flatMap(({ x, y, age, stroke }, index) => {
+    if (age < 0 || age >= 1) return [];
+    const opening = smoothstep((age - 0.05) / 0.35);
+    const expansion = smoothstep((age - 0.40) / 0.33);
+    const scale = 0.23 + 0.32 * opening + 0.45 * expansion;
+    const morph = smoothstep((age - 0.24) / 0.18);
+    // Interpolate the growing ring into the heart's right half. The pressed key stays at the origin.
+    const points = morph > 0 ? contour.map(([x = 0, y = 0], i) => {
+      const angle = Math.PI * i / (contour.length - 1);
+      return [
+        ringRadius * Math.sin(angle) * (1 - morph) + x * morph,
+        -ringRadius * Math.cos(angle) * (1 - morph) + y * morph,
+      ];
+    }) : [];
+    const segments = points.slice(0, -1).map(([x = 0, y = 0], i) => {
+      const [endX = x, endY = y] = points[i + 1] ?? [];
+      const dx = endX - x;
+      const dy = endY - y;
+      return { x, y, dx, dy, lengthSquared: dx * dx + dy * dy };
+    });
+    return [{
+      x, y, age, variant: (stroke ?? index) % 3, scale, segments,
+      radius: ringRadius * scale,
+      flash: clamp(1 - age / 0.09),
+      outline: clamp((age - 0.025) / 0.12) * clamp((1 - age) / 0.35),
+    }];
+  });
+  if (!hearts.length) return () => [0, 0];
+
+  return (x, y) => {
+    let tone = 0;
+    let level = 0;
+    for (const heart of hearts) {
+      const localX = Math.abs(x - heart.x) * maxCol;
+      const localY = (y - heart.y) * maxRow;
+      if (localX > extentX * heart.scale + 0.98 || Math.abs(localY) > extentY * heart.scale + 0.98) continue;
+
+      const distance = Math.hypot(localX, localY);
+      const flash = heart.flash * clamp(1 - distance / 1.35) ** 1.3;
+      let outline = 0;
+      if (distance >= 0.55 && heart.outline > 0) {
+        let edge = Math.abs(distance - heart.radius);
+        if (heart.segments.length) {
+          const scaledX = localX / heart.scale;
+          const scaledY = localY / heart.scale;
+          let nearest = Infinity;
+          for (const { x: startX, y: startY, dx, dy, lengthSquared } of heart.segments) {
+            const x = scaledX - startX;
+            const y = scaledY - startY;
+            const projection = clamp((x * dx + y * dy) / lengthSquared);
+            nearest = Math.min(nearest, (x - projection * dx) ** 2 + (y - projection * dy) ** 2);
+          }
+          edge = Math.sqrt(nearest) * heart.scale;
+        }
+        outline = heart.outline * Math.max(clamp(1 - edge / 0.68), 0.32 * clamp(1 - edge / 0.98));
+      }
+      const strength = Math.max(flash, outline);
+      if (strength > 0 && strength >= level) {
+        tone = heart.variant === 0
+          ? 0.57 + 0.075 * clamp(distance / 4)
+          : 0.37 + 0.45 * wave((heart.age - distance * 0.07) * 1.35 + 0.1 * heart.variant);
+        level = strength;
+      }
+    }
+    return [tone, level];
+  };
 }
 
 // Coordinates and phases match the native bridge renderer.
@@ -62,7 +158,7 @@ function sample(
   pulses: readonly LightingPulse[],
   output: LightingOutput,
 ): [tone: number, level: number] {
-  const [a = 0, b = 0, c = 0, d = 0] = args;
+  const [a = 0, b = 0, c = 0, d = 0, drift = 0] = args;
   const dx = x - 0.5;
   const dy = y - 0.5;
   switch (pattern) {
@@ -101,8 +197,39 @@ function sample(
     }
     case "shadow":
       return [x + y * 0.35, 1 - 0.95 * wave(x * 1.2 + y * 0.2 - t * a) ** 5];
+    case "blades": {
+      const tilt = (y - 0.5) * c;
+      const left = clamp(1 - Math.abs(x + tilt - wave(t * a)) * b);
+      const right = clamp(1 - Math.abs(x - tilt - wave(t * a + 0.5)) * b);
+      return [left >= right ? 0 : 0.5, 0.035 + 0.965 * Math.max(left, right) ** 1.6];
+    }
+    case "plasma-x-scan": {
+      const phase = t * a - 0.25;
+      const span = output === "zones" ? 0.22 : c;
+      const offset = output === "zones" ? span / 2 : (y - 0.5) * span;
+      const width = output === "zones" ? 4.6 : b;
+      const center = span / 2 + (1 - span) * wave(phase);
+      const previous = span / 2 + (1 - span) * wave(phase - 0.065);
+      const beam = (position: number) => Math.max(
+        clamp(1 - Math.abs(position - center) * width) ** 1.15,
+        0.34 * clamp(1 - Math.abs(position - previous) * width * 0.56) ** 2,
+      );
+      const blue = beam(x - offset);
+      const amber = beam(x + offset);
+      const mix = amber / (blue + amber || 1) * 0.5;
+      return [mix, 0.018 + 0.982 * Math.max(blue, amber)];
+    }
+    case "orbit": {
+      const angle = t * a * Math.PI * 2;
+      const head = Math.hypot(dx - 0.34 * Math.cos(angle), (dy - 0.36 * Math.sin(angle)) * 0.58);
+      const tailAngle = angle - 0.8;
+      const tail = Math.hypot(dx - 0.34 * Math.cos(tailAngle), (dy - 0.36 * Math.sin(tailAngle)) * 0.58);
+      const glow = clamp(1 - head * 6) ** 1.6;
+      const trail = 0.55 * clamp(1 - tail * 5) ** 2;
+      return [glow * 0.5, 0.035 + 0.965 * Math.max(glow, trail)];
+    }
     case "rain": {
-      const column = Math.floor(x * c);
+      const column = Math.floor((x + y * drift) * c);
       const f = fract(t * (a + noise(column, 1, d) * 0.25) + noise(column, 0, d) - y * 0.72);
       const drop = clamp(1 - f / b) ** 2;
       return [drop * 0.25, 0.04 + 0.96 * drop];
@@ -146,6 +273,29 @@ function sample(
       }
       return [0, level];
     }
+    case "color-sparks": {
+      let tone = 0;
+      let level = 0;
+      for (const [index, { x: px, y: py, age, stroke = index }] of pulses.entries()) {
+        if (age < 0 || age >= 1) continue;
+        let strength = 0;
+        if (output === "white" || (output === "zones" && Math.min(3, Math.floor(x * 4)) === Math.min(3, Math.floor(px * 4)))) {
+          strength = clamp(1 - age * 1.9);
+        } else if (output === "per-key") {
+          const distance = Math.hypot(x - px, (y - py) * 0.38);
+          const flash = clamp(1 - distance * 25) * clamp(1 - age * 2.1);
+          const nearby = clamp(1 - Math.abs(distance - 0.078) * 29);
+          const twinkle = 0.45 + 0.55 * wave(age * 8 + noise(x, y, stroke));
+          const scatter = nearby * twinkle * clamp((age - 0.045) * 14) * clamp(1 - age * 1.55);
+          strength = Math.max(flash, scatter);
+        }
+        if (strength >= level) {
+          tone = (stroke * 5 + 11) / KEYBLOOM_STROKE_COLORS;
+          level = strength;
+        }
+      }
+      return [tone, level];
+    }
     default:
       return [0, 0];
   }
@@ -176,6 +326,7 @@ export function createKeyBloomSampler(
   elapsed: number,
   brightness: number,
   pulses: readonly LightingPulse[] = [],
+  grid: LightingGrid = { maxCol: 15, maxRow: 5 },
 ) {
   const preset = keyBloomOutputPreset(lighting.preset, output);
   if (!preset || preset.pattern === "screen") return () => BLACK;
@@ -184,8 +335,11 @@ export function createKeyBloomSampler(
   const toHex = (value: number) => Math.round(value).toString(16).padStart(2, "0");
   const scale = clamp(brightness / 100);
   const t = elapsed * lighting.speed;
+  const heart = preset.heartOutline && createHeartRippleSampler(preset.heartOutline, pulses, grid);
   return (x: number, y: number) => {
-    const [tone, level] = sample(preset.pattern, preset.motion ?? [], t, x, y, pulses, output);
+    const [tone, level] = heart
+      ? heart(x, y)
+      : sample(preset.pattern, preset.motion ?? [], t, x, y, pulses, output);
     const strength = level * scale;
     if (output === "white") return "#" + toHex(255 * strength).repeat(3);
     const blend = wave(tone - 0.25);
@@ -257,7 +411,19 @@ export function generateKeyBloomLightingFrame(
   keys: readonly KeyDef[],
   pulses: readonly LightingPulse[] = [],
 ) {
-  const render = createKeyBloomSampler(lighting, output, elapsed, brightness, pulses);
+  const maxCol = Math.max(1, ...keys.map((key) => key.col));
+  const maxRow = Math.max(1, ...keys.map((key) => key.row));
+  const usePhysicalCenters = output === "per-key" && lighting.preset === "spectrum-heart-ripple";
+  const keysByCell = usePhysicalCenters && new Map(keys.map((key) => [key.row * (maxCol + 1) + key.col, key]));
+  const alignedPulses = keysByCell ? pulses.map((pulse) => {
+    const col = Math.round(pulse.x * maxCol);
+    const row = Math.round(pulse.y * maxRow);
+    const key = keysByCell.get(row * (maxCol + 1) + col);
+    const centerX = key ? key.x + key.width / 2 : col + 0.5;
+    const centerY = key ? key.y + (key.height ?? 1) / 2 : row + 0.5;
+    return { ...pulse, x: pulse.x + (centerX - col) / maxCol, y: pulse.y + (centerY - row) / maxRow };
+  }) : pulses;
+  const render = createKeyBloomSampler(lighting, output, elapsed, brightness, alignedPulses, { maxCol, maxRow });
   if (output === "white") {
     const color = render(0.5, 0.5);
     return Object.fromEntries(keys.map((key) => [key.id, color]));
@@ -266,9 +432,11 @@ export function generateKeyBloomLightingFrame(
     const colors = Array.from({ length: 4 }, (_, zone) => render((zone + 0.5) / 4, 0.5));
     return Object.fromEntries(keys.map((key) => [key.id, colors[getKeyZoneIndex(key)] ?? BLACK]));
   }
-  const maxCol = Math.max(1, ...keys.map((key) => key.col));
-  const maxRow = Math.max(1, ...keys.map((key) => key.row));
   return Object.fromEntries(
-    keys.map((key) => [key.id, render(key.col / maxCol, key.row / maxRow)]),
+    keys.map((key) => {
+      const x = usePhysicalCenters ? key.x + key.width / 2 : key.col;
+      const y = usePhysicalCenters ? key.y + (key.height ?? 1) / 2 : key.row;
+      return [key.id, render(x / maxCol, y / maxRow)];
+    }),
   );
 }

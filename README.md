@@ -6,7 +6,7 @@
 
 **Your screen changes. Your keys change with it.**
 
-AuraSync Hub is an open-source RGB keyboard studio for Windows. Mirror your screen across the keys, turn audio into lighting, or choose from 28 KeyBloom effects. Control a laptop and an external keyboard together or independently from one web interface.
+AuraSync Hub is an open-source RGB keyboard studio for Windows. Mirror your screen across the keys, turn audio into lighting, or choose from 34 KeyBloom effects. Control a laptop and an external keyboard together or independently from one web interface.
 
 [Get started](#quick-start) · [Check hardware support](#supported-hardware) · [Troubleshoot](#troubleshooting)
 
@@ -15,7 +15,7 @@ AuraSync Hub is an open-source RGB keyboard studio for Windows. Mirror your scre
 AuraSync talks directly to supported keyboard controllers through its own local HID bridge. It runs independently of OpenRGB, so if your keyboard is missing from OpenRGB’s device list, check the table below for AuraSync support. Hardware control depends on the keyboard’s controller and connection mode.
 
 - **Real-time screen sync** maps colors from your display across the keyboard. Screen Ambilight also supports an audio-driven brightness response.
-- **28 KeyBloom effects** include Rainbow, Raindrops, Retro Snake, Neon Stream, and Reactive Ripple. Reactive effects use key input while AuraSync has focus and clicks on the keyboard preview.
+- **34 KeyBloom effects** include Plasma Blades, Plasma X Scan, Solar Orbit, Meteor Shower, Color Sparks, and Heart Ripple. On per-key RGB keyboards, Heart Ripple starts as an expanding ring and opens into a hollow heart. With the Windows bridge connected, reactive effects follow physical keypresses across apps. You can also click keys in the preview.
 - **Automatic detection** identifies supported hardware and adapts output to per-key RGB, four-zone RGB, or brightness-only backlighting. Choose **Sync all**, **Laptop only**, or **External only**.
 - **Lighting tools** include an audio visualizer, scrolling LED text, a per-key painter with JSON import and export, and separate color calibration for supported laptop and external RGB hardware.
 

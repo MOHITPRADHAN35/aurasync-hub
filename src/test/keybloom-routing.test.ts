@@ -44,7 +44,7 @@ describe("KeyBloom device routing", () => {
       error: expect.stringContaining("Restart"),
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock.mock.calls[0]?.[0]).toBe(baseUrl + "/api/status");
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(baseUrl + "/api/status?target=external");
   });
 
   it("waits for the requested revision to be applied to the detected external keyboard", async () => {
@@ -102,7 +102,7 @@ describe("KeyBloom device routing", () => {
     finishStatus(response({ connected: true, keybloomProtocol: 1 }));
     expect(await result).toMatchObject({ ok: false, hardwareConfirmed: false });
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock.mock.calls[0]?.[0]).toBe(baseUrl + "/api/status");
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(baseUrl + "/api/status?target=lenovo_loq");
   });
 
   it("never reports an internal write as an applied external effect", async () => {
@@ -147,6 +147,37 @@ describe("KeyBloom device routing", () => {
     expect(await sendCustomKeysToBridge(baseUrl, { 0: "#FF0000" }, 100, "external")).toMatchObject(expected);
   });
 
+  it("reports laptop-only success when Sync all can only see the Kreo over Bluetooth", async () => {
+    const status = {
+      connected: true,
+      deviceModel: "lenovo_loq",
+      transport: "internal",
+      externalDeviceModel: "trimode_75",
+      deviceTransports: { trimode_75: "bluetooth", lenovo_loq: "internal" },
+      keybloomProtocol: 1,
+      keybloomPreset: "raindrops",
+      keybloomRevision: 11,
+      keybloomAppliedRevision: 11,
+      requestedKeybloomRevision: 11,
+      hardwareConfirmed: true,
+    };
+    vi.stubGlobal("fetch", vi.fn(async () => response(status)));
+    const partial = { ok: true, hardwareConfirmed: true, notice: expect.stringContaining("Laptop synced.") };
+    expect(await request("all")).toMatchObject(partial);
+    expect(await sendModeToBridge(baseUrl, { mode: "ambilight", params: {}, brightness: 100, paused: false, deviceModel: "all" }))
+      .toMatchObject(partial);
+    expect(await sendCustomKeysToBridge(baseUrl, { 0: "#FF0000" }, 100, "all")).toMatchObject(partial);
+    expect(await request("external")).toMatchObject({ ok: false, hardwareConfirmed: false });
+  });
+
+  it("does not confirm external Ambilight or custom writes using a laptop acknowledgement", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => response({ connected: true, deviceModel: "lenovo_loq", hardwareConfirmed: true })));
+    expect(await sendModeToBridge(baseUrl, { mode: "ambilight", params: {}, brightness: 100, paused: false, deviceModel: "external" }))
+      .toMatchObject({ ok: true, hardwareConfirmed: false });
+    expect(await sendCustomKeysToBridge(baseUrl, { 0: "#FF0000" }, 100, "external"))
+      .toMatchObject({ ok: true, hardwareConfirmed: false });
+  });
+
   it("distinguishes a frame sent to a receiver from keyboard confirmation", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => response({
       connected: true,
@@ -160,5 +191,18 @@ describe("KeyBloom device routing", () => {
       hardwareConfirmed: false,
     })));
     expect(await request()).toEqual({ ok: true, hardwareConfirmed: false, sentOverReceiver: true });
+  });
+
+  it("asks for a bridge restart before sending a new effect to an older bridge", async () => {
+    const fetchMock = vi.fn(async () => response({ connected: true, keybloomProtocol: 1 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const result = await sendModeToBridge(baseUrl, {
+      mode: "keybloom",
+      params: { lightingPreset: "color-sparks" },
+      brightness: 100,
+      paused: false,
+    });
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining("Restart") });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
