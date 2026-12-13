@@ -124,7 +124,7 @@ describe("KeyBloom device routing", () => {
     expect(await result).toMatchObject({ ok: true, hardwareConfirmed: false });
   });
 
-  it("rejects stale Bluetooth write confirmation for preset and custom lighting", async () => {
+  it("accepts Bluetooth preset and custom lighting only from a bridge with Bluetooth support", async () => {
     const bluetooth = {
       connected: true,
       keybloomProtocol: 1,
@@ -141,10 +141,16 @@ describe("KeyBloom device routing", () => {
     const expected = {
       ok: false,
       hardwareConfirmed: false,
-      error: expect.stringContaining("Switch to USB or 2.4 GHz"),
+      error: expect.stringContaining("Update and restart the Windows bridge"),
     };
     expect(await request()).toMatchObject(expected);
     expect(await sendCustomKeysToBridge(baseUrl, { 0: "#FF0000" }, 100, "external")).toMatchObject(expected);
+
+    vi.stubGlobal("fetch", vi.fn(async () => response({ ...bluetooth, swarmBluetoothLighting: true })));
+    const confirmed = { ok: true, hardwareConfirmed: true };
+    expect(await request()).toMatchObject(confirmed);
+    expect(await request("all")).toMatchObject(confirmed);
+    expect(await sendCustomKeysToBridge(baseUrl, { 0: "#FF0000" }, 100, "external")).toMatchObject(confirmed);
   });
 
   it("reports laptop-only success when Sync all can only see the Kreo over Bluetooth", async () => {

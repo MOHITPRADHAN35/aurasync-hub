@@ -23,7 +23,7 @@ AuraSync talks directly to supported keyboard controllers through its own local 
 
 | Device | Connection | AuraSync control |
 | --- | --- | --- |
-| **Kreo Swarm 75%** | USB-C or its paired 2.4 GHz receiver | Per-key RGB using the 80-key layout. Bluetooth is detected for device identification. Use USB-C or 2.4 GHz for lighting. |
+| **Kreo Swarm 75%** | USB-C, paired 2.4 GHz receiver, or Bluetooth | Per-key RGB using the 80-key layout. Bluetooth lighting uses the Windows bridge. |
 | **98% EVision RGB** | USB HID (`320F:5055`) | Per-key RGB with 106 mapped channels. |
 | **Lenovo LOQ / Legion with ITE 8295** | Internal HID (`048D:C993`) | Four-zone RGB on models with that controller. |
 | **Lenovo Legion Spectrum with ITE 8258** | Internal HID (`048D:C197`) | Per-key KeyBloom effects using the firmware-reported matrix. See the [Spectrum protocol reference](https://github.com/BartoszCichecki/LenovoLegionToolkit/blob/master/LenovoLegionToolkit.Lib/Native.cs). |
@@ -59,7 +59,7 @@ In a second terminal opened in the same folder, run `npm.cmd run dev -- --strict
 | **Bridge offline** | Open **Controller → Start / Reconnect Bridge**, or run [`Start_AuraSync_Bridge_Silent.vbs`](scripts/Start_AuraSync_Bridge_Silent.vbs). |
 | **The launcher reports an occupied port** | Close the other program using port `5179` or `8765`, then try again. |
 | **The launcher reports a startup error** | Check the log path in the message under `%LOCALAPPDATA%\AuraSync\Logs`, or use the terminal steps above to see the error directly. |
-| **Kreo light controls unavailable over Bluetooth** | Use the paired **2.4 GHz receiver** or connect over **USB-C** and select the matching mode on the keyboard. |
+| **Kreo Bluetooth lighting unavailable** | Make sure Windows shows the Kreo as connected and restart AuraSync to load the latest Windows bridge. |
 | **A detected keyboard keeps its onboard effect** | Close other RGB utilities that may be using the same controller. Check **Target keyboard**, then click **Apply to Hardware**. |
 | **The laptop shows white backlight only** | Check **Bridge → Laptop Backlight Capability**. Leave **Auto-Detect** enabled unless your laptop has a supported RGB controller. |
 

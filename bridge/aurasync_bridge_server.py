@@ -77,7 +77,6 @@ from keybloom_engine import (
 from audio_visualizer import BeatOnsetTracker, get_beat_bar_color
 from text_banner import GIANT_LETTERS
 from trimode_matrix import (
-    BLUETOOTH_LIGHTING_LIMIT,
     KEY_ID_TO_SWARM_MATRIX,
     TriMode75Keyboard,
     SWARM_KEY_GRID,
@@ -487,7 +486,7 @@ def detect_attached_devices(force=False, active_receiver_path=None):
     return _last_enum_snapshot
 
 
-def _attached_targets(snapshot, *, include_bluetooth=False):
+def _attached_targets(snapshot):
     """Enumerate RGB-capable routes in Auto priority order."""
     targets = []
     swarm = snapshot["swarm"]
@@ -496,7 +495,7 @@ def _attached_targets(snapshot, *, include_bluetooth=False):
         targets.append(("trimode_75", *swarm[:3]))
     if snapshot["hive98"]:
         targets.append(("evision_98", "wired", EVISION_VID, EVISION_98_PID))
-    if swarm is not None and (swarm[0] == "2.4g" or (include_bluetooth and swarm[0] == "bluetooth")):
+    if swarm is not None and swarm[0] in ("2.4g", "bluetooth"):
         targets.append(("trimode_75", *swarm[:3]))
     if laptop is not None:
         targets.append(("lenovo_loq", "internal", laptop[0], laptop[1]))
@@ -624,9 +623,6 @@ class AuraSyncBridgeController:
         with self.usb_lock:
             picked = pick_active_device(self.preferred_device, force=True, active_receiver_path=self._active_receiver_path())
             if picked is None:
-                swarm = detect_attached_devices()["swarm"]
-                if swarm and swarm[0] == "bluetooth" and self.preferred_device in ("auto", "all", "external", "trimode_75"):
-                    raise OSError(BLUETOOTH_LIGHTING_LIMIT)
                 labels = {
                     "external": "External RGB keyboard", "trimode_75": "Kreo Swarm 75%",
                     "evision_98": "98% EVision", "lenovo_loq": "Lenovo laptop",
@@ -1443,10 +1439,9 @@ class AuraSyncBridgeController:
         snap = detect_attached_devices(active_receiver_path=self._active_receiver_path())
         cap_info = self._get_laptop_capability(force=False)
         candidates = _attached_targets(snap)
-        detected = _attached_targets(snap, include_bluetooth=True)
         auto_target = candidates[0] if candidates else None
-        external_target = next((item for item in detected if item[0] != "lenovo_loq"), None)
-        available = [model for model, _, _, _ in detected]
+        external_target = next((item for item in candidates if item[0] != "lenovo_loq"), None)
+        available = [model for model, _, _, _ in candidates]
 
         if self.kb is not None:
             connected = True
@@ -1474,7 +1469,7 @@ class AuraSyncBridgeController:
         worker_alive = bool(self.worker_thread is not None and self.worker_thread.is_alive())
         swarm = snap["swarm"]
         stale_swarm = self.kb is not None and model == "trimode_75" and (
-            swarm is None or swarm[0] != transport or transport == "bluetooth"
+            swarm is None or swarm[0] != transport
         )
         return {
             "connected": connected,
@@ -1490,7 +1485,7 @@ class AuraSyncBridgeController:
             "externalDeviceModel": external_target[0] if external_target else None,
             "deviceTransports": {
                 model: "internal-white" if model == "lenovo_loq" and cap_info.get("effectiveCapability") == "white-backlit" else transport
-                for model, transport, _, _ in detected
+                for model, transport, _, _ in candidates
             },
             "preferredDevice": self.preferred_device,
             "activeMode": self.mode,
@@ -1511,6 +1506,7 @@ class AuraSyncBridgeController:
                 if cap_info.get("hasRgb") else None
             ),
             "keybloomProtocol": 1,
+            "swarmBluetoothLighting": True,
             "keybloomPresets": list(KEYBLOOM_PRESETS),
             "keybloomBackgroundInput": bool(self.keybloom_input and self.keybloom_input.active),
             "keybloomPreset": self.params.get("lightingPreset", "screen-sync") if self.mode == "keybloom" else None,
@@ -1616,7 +1612,7 @@ class AuraSyncBridgeController:
                     for kid in SWARM_KEY_GRID
                 }
                 self._send_swarm_scaled(kb, swarm_map, bright, gen, stop_event)
-                wait_s = max(0, 0.10 - (time.monotonic() - started)) if kb.transport == "2.4g" else 0.16
+                wait_s = max(0, 0.10 - (time.monotonic() - started)) if kb.transport in ("2.4g", "bluetooth") else 0.16
             else:
                 buf = bytearray(3 * EVISION_BUF_LEDS)
                 for kid, (r, g, b) in keys_snapshot.items():
@@ -1718,7 +1714,7 @@ class AuraSyncBridgeController:
             with self.lock:
                 if gen == self.generation and revision == self.keybloom_revision:
                     self.keybloom_applied_revision = revision if confirmed else None
-            interval = 0.10 if getattr(kb, "transport", "") == "2.4g" else 0.065
+            interval = 0.10 if getattr(kb, "transport", "") in ("2.4g", "bluetooth") else 0.065
             stop_event.wait(max(0.0, interval - (time.monotonic() - now)))
 
     def _loop_keybloom(self, kb, sampler, ncols, gen, stop_event):

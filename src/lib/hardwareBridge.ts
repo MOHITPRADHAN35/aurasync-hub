@@ -29,7 +29,7 @@ export type LaptopCapabilityOverride = "auto" | "rgb" | "white-backlit";
 
 export const DEFAULT_BRIDGE_URL = "http://127.0.0.1:8765";
 export const SWARM_BLUETOOTH_LIGHTING_LIMIT =
-  "Kreo Bluetooth is connected. Switch to USB or 2.4 GHz for lighting.";
+  "Update and restart the Windows bridge for Kreo Bluetooth lighting. You can also switch to USB or 2.4 GHz.";
 export type BridgeMapping = Record<number, number>;
 
 export interface BridgeStatus {
@@ -59,6 +59,7 @@ export interface BridgeStatus {
   laptopLighting?: LightingOutput | null | undefined;
   keybloomPreset?: string | null | undefined;
   keybloomProtocol?: number | undefined;
+  swarmBluetoothLighting?: boolean | undefined;
   keybloomPresets?: string[] | undefined;
   keybloomBackgroundInput?: boolean | undefined;
   keybloomRevision?: number | undefined;
@@ -79,7 +80,7 @@ function getTargetLightingLimit(status: Partial<BridgeStatus>, target?: DevicePr
   ) return undefined;
   const transport = status.deviceTransports?.trimode_75 ??
     (status.deviceModel === "trimode_75" ? status.transport : undefined);
-  return transport === "bluetooth" ? SWARM_BLUETOOTH_LIGHTING_LIMIT : undefined;
+  return transport === "bluetooth" && !status.swarmBluetoothLighting ? SWARM_BLUETOOTH_LIGHTING_LIMIT : undefined;
 }
 
 function confirmedLighting(status: Partial<BridgeStatus>, target?: DevicePreference) {
@@ -172,6 +173,7 @@ export async function getBridgeStatus(baseUrl: string, target?: DevicePreference
       laptopLighting: data.laptopLighting ?? null,
       keybloomPreset: data.keybloomPreset,
       keybloomProtocol: data.keybloomProtocol,
+      swarmBluetoothLighting: data.swarmBluetoothLighting === true,
       keybloomPresets: Array.isArray(data.keybloomPresets) ? data.keybloomPresets : undefined,
       keybloomBackgroundInput: data.keybloomBackgroundInput === true,
       keybloomRevision: data.keybloomRevision,

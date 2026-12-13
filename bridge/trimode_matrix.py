@@ -8,7 +8,7 @@ Supports real-time zero-flash-wear per-key RGB streaming:
   - 2.4 GHz Dongle (VID 0x3554, PID 0xFA09, usage_page 0xFF02, Report 0x13 20B):
       CMD 0x88 color-group frames while the receiver has an active keyboard link.
       NEVER writes flash/EEPROM settings over wireless.
-  - Bluetooth (VID 0x3554, PID 0xFA07): detection and read-only status.
+  - Bluetooth (VID 0x3554, PID 0xFA07): live RGB via the vendor HID interface.
 """
 
 import ctypes
@@ -25,7 +25,6 @@ SWARM_WIRELESS_VID = 0x3554
 SWARM_24G_PID = 0xFA09
 SWARM_BT_PID = 0xFA07
 SWARM_WIRELESS_USAGE_PAGE = 0xFF02
-BLUETOOTH_LIGHTING_LIMIT = "Kreo Bluetooth is connected. Switch to USB or 2.4 GHz for lighting."
 
 WIRED_REPORT_ID = 0x06
 WIRED_REPORT_LEN = 520
@@ -43,6 +42,7 @@ LIVE_SUB_KEYS = 1
 LIVE_SUB_SOLID = 2
 # Match the 10 ms spacing verified on the Kreo receiver.
 LIVE_GAP = 0.010
+BLUETOOTH_RETRY_DELAY = 0.035
 LIVE_MAX_BYTES = 200
 LIVE_BUDGET_BYTES = 108
 WIRED_MIN_INTERVAL = 1.0 / 18.0
@@ -401,8 +401,6 @@ class TriMode75Keyboard:
 
     def send_matrix_rgb(self, colors_by_matrix: dict):
         """Stream per-key RGB to hardware in real time (zero flash writes)."""
-        if self.transport == "bluetooth":
-            raise OSError(BLUETOOTH_LIGHTING_LIMIT)
         if not self.dev:
             raise OSError("Kreo Swarm RGB endpoint is closed")
         min_interval = WIRED_MIN_INTERVAL if self.transport == "wired" else WIRELESS_MIN_INTERVAL
@@ -420,12 +418,27 @@ class TriMode75Keyboard:
                 raise OSError(f"Kreo Swarm USB lighting write returned {rc} of {len(report)} bytes")
             return
 
-        for pkt in build_receiver_lighting_reports(colors_by_matrix):
-            rc = self.dev.write(pkt)
-            if rc != len(pkt):
-                raise OSError(f"Kreo Swarm {self.transport} lighting write returned {rc} of {len(pkt)} bytes")
-            time.sleep(LIVE_GAP)
+        reports = build_receiver_lighting_reports(colors_by_matrix)
+        try:
+            self._write_live_reports(reports)
+        except OSError:
+            if self.transport != "bluetooth":
+                raise
+            # Restart from packet zero so firmware can discard an incomplete frame.
+            # If the retry fails, let the bridge reopen the HID session.
+            self._drain_input()
+            time.sleep(BLUETOOTH_RETRY_DELAY)
+            self._write_live_reports(reports)
         self._drain_input()
+
+    def _write_live_reports(self, reports):
+        for packet in reports:
+            written = self.dev.write(packet)
+            if written != len(packet):
+                raise OSError(
+                    f"Kreo Swarm {self.transport} lighting write returned {written} of {len(packet)} bytes"
+                )
+            time.sleep(LIVE_GAP)
 
     def end_direct(self):
         """Stop live frame stream cleanly (firmware automatically resumes onboard lighting in ~1.5s)."""

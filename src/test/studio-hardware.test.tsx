@@ -126,7 +126,7 @@ describe("Hardware Adapter, Disconnection, Reconnection, Sync & Profile Persiste
     expect(reports.length).toBe(7);
   });
 
-  it("sends 2.4 GHz frames with a valid checksum and refuses Bluetooth RGB writes", async () => {
+  it("sends 2.4 GHz frames with a valid checksum and routes Bluetooth RGB through the Windows bridge", async () => {
     const packets: Array<{ id: number; payload: number[] }> = [];
     const receiver: HidDeviceLike = {
       opened: true,
@@ -162,7 +162,7 @@ describe("Hardware Adapter, Disconnection, Reconnection, Sync & Profile Persiste
     packets.length = 0;
     const bluetooth = { ...receiver, productId: 0xfa07 };
     const bluetoothResult = await sendLedFrameOverWebHid(bluetooth, TRIMODE_75_KEYS, { 0: "#8B00FF" }, 100);
-    expect(bluetoothResult).toMatchObject({ ok: false, confirmed: false, error: expect.stringContaining("Switch to USB or 2.4 GHz") });
+    expect(bluetoothResult).toMatchObject({ ok: false, confirmed: false, error: expect.stringContaining("Use the Windows bridge") });
     expect(packets).toEqual([]);
   });
 

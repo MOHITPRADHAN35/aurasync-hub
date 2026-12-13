@@ -191,7 +191,7 @@ class TestSwarmTransport(unittest.TestCase):
         sparse = m.build_receiver_lighting_reports({0: green})
         self.assertEqual(sparse[0][4:10], bytes([0x15, *green, 1, 0]))
 
-    def test_bluetooth_battery_works_but_lighting_is_unavailable(self):
+    def test_bluetooth_reads_battery_and_sends_live_lighting(self):
         import trimode_matrix
         from unittest import mock
 
@@ -229,9 +229,9 @@ class TestSwarmTransport(unittest.TestCase):
             self.assertEqual(kb._read_battery_safe(), 85)
 
         writes.clear()
-        with self.assertRaisesRegex(OSError, "Switch to USB or 2.4 GHz"):
-            kb.send_matrix_rgb({0: (140, 0, 255)})
-        self.assertEqual(writes, [])
+        colors = {0: (140, 0, 255)}
+        kb.send_matrix_rgb(colors)
+        self.assertEqual(writes, trimode_matrix.build_receiver_lighting_reports(colors))
 
         kb.transport = "2.4g"
         with mock.patch("trimode_matrix.time.sleep"):
@@ -249,6 +249,33 @@ class TestSwarmTransport(unittest.TestCase):
         ):
             kb._last_live = 0.0
             kb.send_matrix_rgb({0: (255, 0, 128), 12: (0, 220, 255)})
+
+    def test_bluetooth_retries_a_partial_frame_from_packet_zero(self):
+        import trimode_matrix as m
+
+        colors = {index: (255, 0, 128) for index in range(25)}
+        reports = m.build_receiver_lighting_reports(colors)
+        kb = m.TriMode75Keyboard()
+        kb.transport = "bluetooth"
+        kb.dev = Mock()
+        kb.dev.read.return_value = []
+        for error in (-1, OSError("Bluetooth write failed")):
+            with self.subTest(error=error), patch.object(m.time, "sleep"):
+                kb.dev.write.reset_mock()
+                kb.dev.write.side_effect = [len(reports[0]), error, *map(len, reports)]
+                kb.send_matrix_rgb(colors)
+                self.assertEqual(
+                    [call.args[0] for call in kb.dev.write.call_args_list],
+                    [*reports[:2], *reports],
+                )
+
+        with patch.object(m.time, "sleep"):
+            kb.dev.write.reset_mock()
+            kb.dev.write.side_effect = None
+            kb.dev.write.return_value = -1
+            with self.assertRaisesRegex(OSError, "bluetooth lighting write returned -1"):
+                kb.send_matrix_rgb(colors)
+            self.assertEqual(kb.dev.write.call_count, 2)
 
     def test_idle_receiver_never_takes_priority_over_an_active_transport(self):
         import trimode_matrix as m
@@ -299,7 +326,7 @@ class TestSwarmTransport(unittest.TestCase):
         ctrl._target_probe_result = (tag, None)
         self.assertTrue(ctrl._lighting_target_changed(now))
 
-    def test_bluetooth_is_detected_but_excluded_from_lighting_targets(self):
+    def test_bluetooth_is_selected_for_lighting_and_invalidates_stale_usb_confirmation(self):
         bridge = aurasync_bridge_server
         controller = bridge.AuraSyncBridgeController()
         snapshot = {"hive98": False, "swarm": ("bluetooth", 0x3554, 0xFA07, b"bluetooth"), "loq": (0x048D, 0xC993)}
@@ -311,10 +338,9 @@ class TestSwarmTransport(unittest.TestCase):
             status = controller.get_status()
             self.assertEqual(status["externalDeviceModel"], "trimode_75")
             self.assertEqual(status["deviceTransports"]["trimode_75"], "bluetooth")
-            self.assertEqual(bridge.pick_active_device("all")[0], "lenovo_loq")
-            self.assertFalse(status["connected"])
-            with self.assertRaisesRegex(OSError, "Switch to USB or 2.4 GHz"):
-                controller._ensure_kb()
+            self.assertEqual(bridge.pick_active_device("all")[:2], ("trimode_75", "bluetooth"))
+            self.assertTrue(status["connected"])
+            self.assertTrue(status["swarmBluetoothLighting"])
             controller.kb = bridge.TriMode75Keyboard()
             controller.kb.vid, controller.kb.pid = 0x258A, 0x010C
             controller.device_model, controller.transport = "trimode_75", "wired"

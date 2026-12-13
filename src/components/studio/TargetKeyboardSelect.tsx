@@ -38,7 +38,8 @@ export function TargetKeyboardSelect({
   const external = c.detectedExternal;
   const transport = external ? c.bridgeStatus.deviceTransports?.[external] : null;
   const profile = external ? KEYBOARD_PROFILES[external] : null;
-  const bluetoothOnly = external === "trimode_75" && transport === "bluetooth";
+  const bluetoothNeedsBridgeUpdate = external === "trimode_75" && transport === "bluetooth" &&
+    !c.bridgeStatus.swarmBluetoothLighting;
   const fallback = c.bridgeStatus.reachable ? "not detected" : "bridge offline";
 
   return (
@@ -66,7 +67,7 @@ export function TargetKeyboardSelect({
                 {external === "trimode_75" ? "Kreo Swarm" : "EVision"}
                 {" · "}
                 {profile.formFactor}
-                {!bluetoothOnly && (profile.isZonedRgb ? ` · ${profile.zoneCount ?? 4}-zone RGB` : " · Per-key RGB")}
+                {!bluetoothNeedsBridgeUpdate && (profile.isZonedRgb ? ` · ${profile.zoneCount ?? 4}-zone RGB` : " · Per-key RGB")}
                 {transport ? " · " + transportNames[transport] : ""}
               </>
             ) : (
@@ -74,8 +75,8 @@ export function TargetKeyboardSelect({
             )}
           </p>
         )}
-        {c.selectedDevice !== "lenovo_loq" && bluetoothOnly && (
-          <p>Set the Kreo’s mode switch to USB and connect a data cable, or use its 2.4 GHz receiver.</p>
+        {c.selectedDevice !== "lenovo_loq" && bluetoothNeedsBridgeUpdate && (
+          <p>Update and restart the Windows bridge to use Kreo Bluetooth lighting.</p>
         )}
         {c.selectedDevice !== "external" && (
           <p>Laptop · {c.laptopLighting ? laptopModes[c.laptopLighting] : fallback}</p>

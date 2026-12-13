@@ -1,5 +1,4 @@
 import type { KeyDef, KeyboardModel } from "./keyboardLayout";
-import { SWARM_BLUETOOTH_LIGHTING_LIMIT } from "./hardwareBridge";
 
 export type AdapterKind = "native-bridge" | "webhid" | "webusb";
 
@@ -63,7 +62,7 @@ export function matchKnownDevice(
       name: "Kreo Swarm 75% (Bluetooth)",
       protocol: "Bluetooth HID",
       rgbSupportedOverWebHid: false,
-      notes: SWARM_BLUETOOTH_LIGHTING_LIMIT,
+      notes: "Use the Windows bridge for Bluetooth RGB lighting.",
     };
   }
   if (vendorId === 0x3554 && productId === 0xfa09) {
