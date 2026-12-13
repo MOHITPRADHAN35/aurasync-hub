@@ -21,6 +21,25 @@ class TestKeyBloomLighting(unittest.TestCase):
                 self.assertTrue(all(0 <= channel <= 255 for channel in result), (preset, output))
         self.assertEqual(bridge._sanitize_params("keybloom", {"lightingPreset": "invalid"})["lightingPreset"], "screen-sync")
 
+    def test_wireless_reaction_can_render_a_single_packet_for_one_keypress(self):
+        from trimode_matrix import KEY_ID_TO_SWARM_MATRIX, build_receiver_lighting_reports
+
+        ctrl = bridge.AuraSyncBridgeController()
+        ctrl.mode = "keybloom"
+        ctrl.params = bridge._sanitize_params("keybloom", {"lightingPreset": "reaction"})
+        row, col = bridge.SWARM_KEY_GRID[59]
+        x, y = col / 15, row / 5
+        ctrl.keybloom_pulse(x, y)
+        self.assertTrue(ctrl.custom_wake.is_set())
+
+        render = make_sampler(ctrl.params, "per-key", 0, ((x, y, 0.01, 0),), reaction_floor=0)
+        colors = {
+            KEY_ID_TO_SWARM_MATRIX[key]: render(c / 15, r / 5)
+            for key, (r, c) in bridge.SWARM_KEY_GRID.items()
+        }
+        self.assertNotEqual(colors[KEY_ID_TO_SWARM_MATRIX[59]], (0, 0, 0))
+        self.assertEqual(len(build_receiver_lighting_reports(colors)), 1)
+
     def test_native_dual_sync_uses_each_devices_capabilities(self):
         for laptop in (
             LenovoLOQKeyboard(calibration=CALIBRATION_PRESETS["raw"]),

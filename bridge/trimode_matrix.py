@@ -47,6 +47,7 @@ LIVE_MAX_BYTES = 200
 LIVE_BUDGET_BYTES = 108
 WIRED_MIN_INTERVAL = 1.0 / 18.0
 WIRELESS_MIN_INTERVAL = 1.0 / 10.0
+BLUETOOTH_REACTION_MIN_INTERVAL = 0.05
 
 SWARM_MATRIX_LEN = 126
 
@@ -399,11 +400,15 @@ class TriMode75Keyboard:
             # never drop an active output stream because the input drain raised.
             pass
 
-    def send_matrix_rgb(self, colors_by_matrix: dict):
+    def send_matrix_rgb(self, colors_by_matrix: dict, *, low_latency=False):
         """Stream per-key RGB to hardware in real time (zero flash writes)."""
         if not self.dev:
             raise OSError("Kreo Swarm RGB endpoint is closed")
-        min_interval = WIRED_MIN_INTERVAL if self.transport == "wired" else WIRELESS_MIN_INTERVAL
+        wired = self.transport == "wired"
+        reports = [] if wired else build_receiver_lighting_reports(colors_by_matrix)
+        min_interval = WIRED_MIN_INTERVAL if wired else WIRELESS_MIN_INTERVAL
+        if low_latency and self.transport == "bluetooth" and len(reports) <= 2:
+            min_interval = BLUETOOTH_REACTION_MIN_INTERVAL
         wait = self._last_live + min_interval - time.monotonic()
         if wait > 0:
             time.sleep(wait)
@@ -418,7 +423,6 @@ class TriMode75Keyboard:
                 raise OSError(f"Kreo Swarm USB lighting write returned {rc} of {len(report)} bytes")
             return
 
-        reports = build_receiver_lighting_reports(colors_by_matrix)
         try:
             self._write_live_reports(reports)
         except OSError:

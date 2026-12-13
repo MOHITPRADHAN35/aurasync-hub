@@ -879,7 +879,8 @@ class AuraSyncBridgeController:
         self.last_preview = preview
 
         sig = None
-        if kb.transport == "wired":
+        reaction = self.mode == "keybloom" and self.params.get("lightingPreset") == "reaction"
+        if kb.transport == "wired" or reaction:
             sig = bytes(b for m in sorted(matrix_colors) for b in (m, *matrix_colors[m]))
             if sig == self.last_sent_buf and (time.time() - self.last_sent_time) < 0.75:
                 return self.hardware_confirmed
@@ -891,7 +892,10 @@ class AuraSyncBridgeController:
             ):
                 return
             try:
-                kb.send_matrix_rgb(matrix_colors)
+                if reaction and kb.transport == "bluetooth":
+                    kb.send_matrix_rgb(matrix_colors, low_latency=True)
+                else:
+                    kb.send_matrix_rgb(matrix_colors)
                 self.last_sent_buf = sig
                 self.last_sent_time = time.time()
                 self.hardware_confirmed = True
@@ -1285,6 +1289,7 @@ class AuraSyncBridgeController:
         color_index = self.next_keybloom_stroke if stroke is None else stroke
         self.next_keybloom_stroke = (color_index + 1) % STROKE_COLORS
         self.keybloom_pulses.append((*point, time.monotonic(), color_index))
+        self.custom_wake.set()
 
     def keybloom_usage(self, usage):
         with self.lock:
@@ -1672,8 +1677,9 @@ class AuraSyncBridgeController:
 
     def _loop_keybloom_lighting(self, kb, gen, stop_event):
         while not stop_event.is_set() and gen == self.generation:
-            now = time.monotonic()
             with self.lock:
+                self.custom_wake.clear()
+                now = time.monotonic()
                 params = dict(self.params)
                 bright = self.brightness
                 if self.keybloom_input and gen == self.generation:
@@ -1693,7 +1699,13 @@ class AuraSyncBridgeController:
             elapsed = max(0, now - started)
             heart = preset == "spectrum-heart-ripple"
             layout = "trimode_75" if is_swarm else None if is_laptop else "evision_98"
-            full = make_keybloom_sampler(params, "per-key", elapsed, pulses, grid_steps=(cols - 1, 5), layout=layout)
+            wireless = is_swarm and kb.transport in ("2.4g", "bluetooth")
+            # A dim background would force every key into each wireless reaction frame.
+            reaction_floor = 0 if wireless and preset == "reaction" else 0.04
+            full = make_keybloom_sampler(
+                params, "per-key", elapsed, pulses, grid_steps=(cols - 1, 5),
+                layout=layout, reaction_floor=reaction_floor,
+            )
 
             def laptop_pattern(laptop):
                 if isinstance(laptop, LegionSpectrumKeyboard):
@@ -1714,8 +1726,8 @@ class AuraSyncBridgeController:
             with self.lock:
                 if gen == self.generation and revision == self.keybloom_revision:
                     self.keybloom_applied_revision = revision if confirmed else None
-            interval = 0.10 if getattr(kb, "transport", "") in ("2.4g", "bluetooth") else 0.065
-            stop_event.wait(max(0.0, interval - (time.monotonic() - now)))
+            interval = 0.10 if wireless else 0.065
+            self.custom_wake.wait(max(0.0, interval - (time.monotonic() - now)))
 
     def _loop_keybloom(self, kb, sampler, ncols, gen, stop_event):
         current_colors = None

@@ -54,7 +54,7 @@ def rgb(hex_color):
     return tuple(bytes.fromhex(hex_color[1:]))
 
 
-def sample(pattern, args, t, x, y, pulses, output):
+def sample(pattern, args, t, x, y, pulses, output, reaction_floor=0.04):
     a, b, c, d, drift = (*args, 0, 0, 0, 0, 0)[:5]
     dx, dy = x - 0.5, y - 0.5
     if pattern == "solid":
@@ -133,7 +133,7 @@ def sample(pattern, args, t, x, y, pulses, output):
         f = wave(x * 1.9 + b * y * 0.7 + t * a) * 0.55 + wave(x * 7.1 + y * 2.2 - t * a * 0.7) * 0.45
         return f * 0.5, 0.11 + 0.89 * f
     if pattern == "reaction":
-        level = 0.04
+        level = reaction_floor
         for px, py, age, *_ in pulses:
             if not 0 <= age < 1:
                 continue
@@ -240,7 +240,7 @@ def make_heart_ripple_sampler(contour, pulses, grid_steps):
     return render
 
 
-def make_sampler(params, output, time_seconds, pulses=(), grid_steps=(15, 5), layout=None):
+def make_sampler(params, output, time_seconds, pulses=(), grid_steps=(15, 5), layout=None, *, reaction_floor=0.04):
     preset = PRESETS[params["lightingPreset"]]
     if output != "per-key":
         preset = PRESETS[preset["zone" if output == "zones" else "white"]]
@@ -269,7 +269,7 @@ def make_sampler(params, output, time_seconds, pulses=(), grid_steps=(15, 5), la
     def render(x, y):
         if centers:
             x, y = physical_point(x, y)
-        tone, level = heart(x, y) if heart else sample(pattern, args, t, x, y, pulses, output)
+        tone, level = heart(x, y) if heart else sample(pattern, args, t, x, y, pulses, output, reaction_floor)
         if output == "white":
             return (round(255 * level),) * 3
         if palette == "rainbow":
