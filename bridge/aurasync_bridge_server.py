@@ -859,7 +859,6 @@ class AuraSyncBridgeController:
         scale = max(0.0, min(1.0, brightness_pct / 100.0))
         kcal = self.external_calibration
         cal_cache = {}
-        scaled_keys = {}
         preview = {}
         matrix_colors = {}
         for kid, (r, g, b) in key_colors.items():
@@ -873,7 +872,6 @@ class AuraSyncBridgeController:
                 c = (max(0, min(255, sr)), max(0, min(255, sg)), max(0, min(255, sb)))
                 cal_cache[rgb] = c
             sr, sg, sb = c
-            scaled_keys[kid] = c
             preview[str(kid)] = f"#{sr:02X}{sg:02X}{sb:02X}"
             mat_idx = KEY_ID_TO_SWARM_MATRIX.get(kid)
             if mat_idx is not None:
@@ -884,14 +882,11 @@ class AuraSyncBridgeController:
             matrix_colors.setdefault(90, matrix_colors[84])
         self.last_preview = preview
 
-        sig = bytes(
-            b
-            for m in sorted(matrix_colors)
-            for b in (m, *matrix_colors[m])
-        )
-        now = time.time()
-        if kb.transport != "2.4g" and sig == self.last_sent_buf and (now - self.last_sent_time) < 0.75:
-            return self.hardware_confirmed
+        sig = None
+        if kb.transport == "wired":
+            sig = bytes(b for m in sorted(matrix_colors) for b in (m, *matrix_colors[m]))
+            if sig == self.last_sent_buf and (time.time() - self.last_sent_time) < 0.75:
+                return self.hardware_confirmed
 
         with self.usb_lock:
             if (
@@ -1703,7 +1698,6 @@ class AuraSyncBridgeController:
             heart = preset == "spectrum-heart-ripple"
             layout = "trimode_75" if is_swarm else None if is_laptop else "evision_98"
             full = make_keybloom_sampler(params, "per-key", elapsed, pulses, grid_steps=(cols - 1, 5), layout=layout)
-            grid = [[full(c / (cols - 1), r / 5) for c in range(cols)] for r in range(6)]
 
             def laptop_pattern(laptop):
                 if isinstance(laptop, LegionSpectrumKeyboard):
@@ -1719,7 +1713,7 @@ class AuraSyncBridgeController:
 
             unmapped = None if heart else lambda led: full(min(20, led // 8) / 20, (led % 8) / 7)
             confirmed = self._emit_spatial(
-                kb, lambda r, c: grid[r][c], unmapped, bright, gen, stop_event, laptop_pattern=laptop_pattern,
+                kb, lambda r, c: full(c / (cols - 1), r / 5), unmapped, bright, gen, stop_event, laptop_pattern=laptop_pattern,
             )
             with self.lock:
                 if gen == self.generation and revision == self.keybloom_revision:

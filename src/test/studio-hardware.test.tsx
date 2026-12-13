@@ -55,6 +55,32 @@ describe("Hardware Adapter, Disconnection, Reconnection, Sync & Profile Persiste
     vi.restoreAllMocks();
   });
 
+  it("publishes animated preview frames without re-rendering the studio controller", async () => {
+    let tick: FrameRequestCallback = () => {};
+    const raf = vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
+      tick = callback;
+      return 1;
+    });
+    const ctrl = mountControllerHook();
+    try {
+      await act(async () => ctrl.current.setMode("effects"));
+      expect(raf).toHaveBeenCalled();
+      const controller = ctrl.current;
+      const onFrame = vi.fn();
+      const unsubscribe = controller.frames.subscribe(onFrame);
+      act(() => {
+        tick(100);
+        tick(160);
+      });
+      expect(onFrame).toHaveBeenCalledTimes(2);
+      expect(ctrl.current).toBe(controller);
+      expect(ctrl.current.previewFrame).toBe(controller.frames.get());
+      unsubscribe();
+    } finally {
+      ctrl.unmount();
+    }
+  });
+
   it("identifies 98% EVision, 75% Tri-Mode, and Lenovo LOQ hardware and fails gracefully on unsupported WebHID keyboards", async () => {
     expect(matchKnownDevice(0x320f, 0x5055)?.model).toBe("evision_98");
     expect(matchKnownDevice(0x258a, 0x010c)?.model).toBe("trimode_75");

@@ -238,12 +238,8 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
     return EVISION_98_KEYS;
   });
 
-  const [previewFrame, setPreviewFrame] = useState<Record<number, string>>(() =>
-    createDefaultChannelMap("#0F172A")
-  );
-  const previewFrameRef = useRef<Record<number, string>>(previewFrame);
   const [frames] = useState(() => createFrameStore(createDefaultChannelMap("#0F172A")));
-  const [zoneStrip, setZoneStrip] = useState<string[]>(() => Array(21).fill("#00E5FF"));
+  const zoneStrip = useRef<string[]>(Array(21).fill("#00E5FF"));
 
   // AuraSync painter & bridge state helpers
   const [brushColor, setBrushColor] = useState("#6EE7CF");
@@ -627,8 +623,6 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
         scaled[k.id] = isWhiteOnly ? toWhiteLuminanceHex(c) : c;
       }
       frames.set(scaled);
-      previewFrameRef.current = scaled;
-      setPreviewFrame(scaled);
       return;
     }
 
@@ -639,8 +633,11 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
       const numCols = profile?.maxCols ?? 21;
       const isWhiteOnly =
         keyboardModel === "lenovo_loq" && bridgeStatus.laptopCapability === "white-backlit";
+      const previewInterval = settings.reducedMotion ? 160 : 75;
+      let timer: ReturnType<typeof setTimeout> | undefined;
       const poll = async () => {
         if (!active) return;
+        const started = performance.now();
         const res = await getBridgePreview(bridgeUrl, bridgeTarget);
         const correctTarget = !res.deviceModel || res.deviceModel === keyboardModel;
         const correctPreset = !useKeyBloomPreset || (
@@ -654,23 +651,23 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
               )
             : res.keys;
           frames.set(out);
-          previewFrameRef.current = out;
-          setPreviewFrame(out);
           if (res.mode === "keybloom") {
             const strip: string[] = Array(numCols).fill("#0F172A");
             for (const k of activeKeys) {
               const kv = out[k.id];
               if (kv && k.col < numCols) strip[k.col] = kv;
             }
-            setZoneStrip(strip);
+            zoneStrip.current = strip;
           }
+        }
+        if (active) {
+          timer = setTimeout(() => void poll(), Math.max(0, previewInterval - (performance.now() - started)));
         }
       };
       void poll();
-      const id = setInterval(() => void poll(), settings.reducedMotion ? 160 : 75);
       return () => {
         active = false;
-        clearInterval(id);
+        clearTimeout(timer);
       };
     }
 
@@ -707,7 +704,7 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
       } else if (mode === "keybloom") {
         const res = generateKeyBloomFrame(t, keybloom, brightness, activeKeys);
         nextFrame = res.keyColors;
-        setZoneStrip(res.zoneStrip);
+        zoneStrip.current = res.zoneStrip;
       } else if (mode === "ambilight") {
         nextFrame = generateAmbilightFrame(t, ambilight, brightness, activeKeys);
       } else if (mode === "visualizer") {
@@ -758,8 +755,6 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
       }
 
       frames.set(nextFrame);
-      previewFrameRef.current = nextFrame;
-      setPreviewFrame(nextFrame);
       rafId = requestAnimationFrame(tick);
     };
 
@@ -840,7 +835,7 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
             mode === "custom"
               ? customPayload
               : mode === "effects"
-                ? previewFrameRef.current
+                ? frames.get()
                 : mode === "keybloom"
                   ? [keybloom, keyBloomLighting]
                   : mode === "ambilight"
@@ -866,7 +861,7 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
           }
           const frame = useKeyBloomPreset
             ? generateKeyBloomLightingFrame(keyBloomLighting, lightingOutput, 0, 100, activeKeys)
-            : mode === "custom" ? customPayload : previewFrameRef.current;
+            : mode === "custom" ? customPayload : frames.get();
           const wRes = await sendLedFrameOverWebHid(webHidRef.current, activeKeys, frame, brightness);
           if (!isCurrent()) return;
           if (wRes.ok && wRes.confirmed) {
@@ -885,7 +880,7 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
           if (!isCurrent()) return;
         }
         if (!outputPaused && (mode === "custom" || mode === "effects")) {
-          const keysOut = mode === "custom" ? customPayload : previewFrameRef.current;
+          const keysOut = mode === "custom" ? customPayload : frames.get();
           const res = await sendCustomKeysToBridge(bridgeUrl, keysOut, brightness, bridgeTarget);
           if (!isCurrent()) return;
           if (res.ok && res.hardwareConfirmed) {
@@ -987,6 +982,7 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
       liveSync,
       mode,
       editor,
+      frames,
       bridgeUrl,
       customMap,
       brightness,
@@ -1711,8 +1707,8 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
     copySelectedColors,
     pasteCopiedColors,
     triggerKeyPulse,
-    previewFrame,
-    zoneStrip,
+    get previewFrame() { return frames.get(); },
+    get zoneStrip() { return zoneStrip.current; },
     bridgeUrl,
     setBridgeUrl,
     liveSync,
