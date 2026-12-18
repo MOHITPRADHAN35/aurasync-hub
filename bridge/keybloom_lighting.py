@@ -307,6 +307,7 @@ def make_wired_heart_sampler(config, pulses, grid_steps, centers, speed):
 
 def make_sampler(params, output, time_seconds, pulses=(), grid_steps=(15, 5), layout=None, *, reaction_floor=0.04, wired=False):
     preset = PRESETS[params["lightingPreset"]]
+    pulse_speed = params["lightingSpeed"] if preset.get("pulseSpeed") else 1
     if output != "per-key":
         preset = PRESETS[preset["zone" if output == "zones" else "white"]]
     pattern = preset["pattern"]
@@ -333,9 +334,14 @@ def make_sampler(params, output, time_seconds, pulses=(), grid_steps=(15, 5), la
         return lambda x, y: wired_render(*physical_point(x, y))
 
     heart = (
-        make_heart_ripple_sampler(preset["heartOutline"], aligned_pulses, grid_steps, preset["heartDuration"])
+        make_heart_ripple_sampler(
+            preset["heartOutline"], aligned_pulses, grid_steps, preset["heartDuration"] / pulse_speed,
+        )
         if "heartOutline" in preset else None
     )
+
+    if heart is None and pulse_speed != 1:
+        pulses = tuple((x, y, age * pulse_speed, *stroke) for x, y, age, *stroke in pulses)
 
     def render(x, y):
         if centers:

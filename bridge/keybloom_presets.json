@@ -306,6 +306,7 @@
   },
   {
     "id": "reactive-ripple",
+    "pulseSpeed": true,
     "label": "Reactive Ripple",
     "group": "Reactive",
     "pattern": "reaction",
@@ -375,6 +376,7 @@
   },
   {
     "id": "spectrum-heart-ripple",
+    "pulseSpeed": true,
     "label": "Heart Ripple",
     "group": "Reactive",
     "pattern": "spectrum-heart-ripple",

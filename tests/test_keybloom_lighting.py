@@ -40,6 +40,20 @@ class TestKeyBloomLighting(unittest.TestCase):
         self.assertNotEqual(colors[KEY_ID_TO_SWARM_MATRIX[59]], (0, 0, 0))
         self.assertEqual(len(build_receiver_lighting_reports(colors)), 1)
 
+    def test_ripple_speed_changes_spread_and_lifetime(self):
+        for preset, age in (("spectrum-heart-ripple", 0.62), ("reactive-ripple", 0.30)):
+            with self.subTest(preset=preset):
+                params = bridge._sanitize_params("keybloom", {"lightingPreset": preset})
+                def render(speed, seconds):
+                    sampler = make_sampler(
+                        {**params, "lightingSpeed": speed}, "per-key", 0,
+                        [(0.4, 0.6, seconds, 0)], layout="trimode_75",
+                    )
+                    return [sampler(c / 15, r / 5) for r, c in bridge.SWARM_KEY_GRID.values()]
+
+                self.assertEqual(render(1, age), render(2, age / 2))
+                self.assertNotEqual(render(0.25, 1.8), render(3, 1.8))
+
     def test_native_dual_sync_uses_each_devices_capabilities(self):
         for laptop in (
             LenovoLOQKeyboard(calibration=CALIBRATION_PRESETS["raw"]),
@@ -308,7 +322,7 @@ class TestKeyBloomLighting(unittest.TestCase):
                     with patch.object(bridge.time, "monotonic", return_value=10):
                         ctrl._loop_keybloom_lighting(ctrl.kb, 0, stop)
                     actual = ctrl._emit_spatial.call_args.args[1]
-                    pulses = [(0.4, 0.6, age, 0)] if age < PRESETS["spectrum-heart-ripple"]["heartDuration"] or transport == "wired" else []
+                    pulses = [(0.4, 0.6, age, 0)] if age < PRESETS["spectrum-heart-ripple"]["heartDuration"] / 0.25 or transport == "wired" else []
                     expected = make_sampler(ctrl.params, "per-key", 0, pulses,
                                             layout="trimode_75", wired=transport == "wired")
                     for r, c in bridge.SWARM_KEY_GRID.values():

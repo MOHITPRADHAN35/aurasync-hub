@@ -337,13 +337,17 @@ export function createKeyBloomSampler(
   const toHex = (value: number) => Math.round(value).toString(16).padStart(2, "0");
   const scale = clamp(brightness / 100);
   const t = elapsed * lighting.speed;
+  const pulseSpeed = presetsById.get(lighting.preset)?.pulseSpeed ? lighting.speed : 1;
   const heart = preset.heartOutline && preset.heartDuration
-    ? createHeartRippleSampler(preset.heartOutline, preset.heartDuration, pulses, grid)
+    ? createHeartRippleSampler(preset.heartOutline, preset.heartDuration / pulseSpeed, pulses, grid)
     : undefined;
+  const timedPulses = !heart && pulseSpeed !== 1
+    ? pulses.map((pulse) => ({ ...pulse, age: pulse.age * pulseSpeed }))
+    : pulses;
   return (x: number, y: number) => {
     const [tone, level] = heart
       ? heart(x, y)
-      : sample(preset.pattern, preset.motion ?? [], t, x, y, pulses, output);
+      : sample(preset.pattern, preset.motion ?? [], t, x, y, timedPulses, output);
     const strength = level * scale;
     if (output === "white") return "#" + toHex(255 * strength).repeat(3);
     const blend = wave(tone - 0.25);
@@ -411,9 +415,9 @@ export function queueKeyBloomPulse(
   const preset = presetsById.get(presetId);
   const interval = preset?.heartRepeatInterval;
   if (!interval) return [...queued.slice(-11), { ...pulse, when: now }];
-  const duration = wired && preset.wiredHeart
-    ? preset.wiredHeart.durationSeconds / speed
-    : preset.heartDuration ?? 1;
+  const duration = (wired && preset.wiredHeart
+    ? preset.wiredHeart.durationSeconds
+    : preset.heartDuration ?? 1) / speed;
   const active = queued.filter(({ when }) => now - when < duration);
   let when = now;
   for (const previous of active) {

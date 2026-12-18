@@ -1,6 +1,8 @@
 import { EVISION_98_KEYS, type KeyDef } from "./keyboardLayout";
 
 export interface KeyBloomParams {
+  brightnessSync?: boolean;
+  brightnessIntensity?: number;
   zoneMode: "21_columns" | "5_zones" | "7_zones" | "2d_grid";
   brightnessFactor: number;
   saturationFactor: number;

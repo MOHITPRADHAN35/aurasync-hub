@@ -500,11 +500,14 @@ class WhiteBacklitLaptopKeyboard:
             return False
         peak_lum = max(0.299 * r + 0.587 * g + 0.114 * b for r, g, b in zones_rgb)
         if self.white_levels >= 2:
-            level = 0 if peak_lum < 22 else (1 if peak_lum < 145 else 2)
+            # Hysteresis keeps small scene changes from toggling physical steps.
+            off_threshold = 28 if self._last_level == 0 else 18
+            high_threshold = 136 if self._last_level == 2 else 154
+            level = 0 if peak_lum < off_threshold else (1 if peak_lum < high_threshold else 2)
             cmd = (0x00023, 0x10023, 0x20023)[level]
             ioctl = IOCTL_ENERGY_KEYBOARD
         else:
-            level = 0 if peak_lum < 28 else 1
+            level = 0 if peak_lum < (34 if self._last_level == 0 else 22) else 1
             cmd = 0x9 if level == 0 else 0x8
             ioctl = IOCTL_ENERGY_SETTINGS
 

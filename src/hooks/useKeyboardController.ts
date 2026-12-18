@@ -124,6 +124,8 @@ const DEFAULT_SETTINGS: StudioSettings = {
 };
 
 const DEFAULT_KEYBLOOM: KeyBloomParams = {
+  brightnessSync: true,
+  brightnessIntensity: 75,
   zoneMode: "21_columns",
   brightnessFactor: 5.0,
   saturationFactor: 6.5,
@@ -558,6 +560,7 @@ export function useKeyboardController({ autoApplyStartup = false } = {}) {
   const paired = webHidRef.current;
   const pairedMatch = paired && matchKnownDevice(paired.vendorId, paired.productId, paired.productName);
   const useDirectHardware = settings.preferredAdapter === "webhid" &&
+    !(mode === "keybloom" && !useKeyBloomPreset && bridgeStatus.reachable) &&
     bridgeTarget !== "all" && Boolean(pairedMatch?.rgbSupportedOverWebHid) &&
     !(bridgeStatus.reachable && paired?.vendorId === 0x3554 && paired?.productId === 0xfa09) &&
     (bridgeTarget === "external"

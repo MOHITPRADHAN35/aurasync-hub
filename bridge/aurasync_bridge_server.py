@@ -66,6 +66,8 @@ from screen_sync import (
     apply_color_modulation,
 )
 from background_keyboard import BackgroundKeyboardInput
+from movie_capture import MOVIE_CAPTURE, SceneBrightness
+import numpy as np
 from keybloom_lighting import KEY_INPUT_POINTS, PRESETS as KEYBLOOM_PRESETS, STROKE_COLORS
 from keybloom_lighting import make_sampler as make_keybloom_sampler
 from lenovo_spectrum import LegionSpectrumKeyboard
@@ -226,6 +228,8 @@ def _sanitize_params(mode, raw_params):
             value = raw_params.get(key)
             valid = isinstance(value, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", value)
             p[key] = value if valid and not legacy_double and not (legacy_scan and value.upper() == old_color) else default
+        p["brightnessSync"] = raw_params.get("brightnessSync") is True
+        p["brightnessIntensity"] = _clamp_float(raw_params.get("brightnessIntensity"), 0, 100, 75)
         p["brightnessFactor"] = _clamp_float(raw_params.get("brightnessFactor"), 1.0, 10.0, 5.0)
         p["saturationFactor"] = _clamp_float(raw_params.get("saturationFactor"), 1.0, 8.0, 6.5)
         p["colorChangeThreshold"] = _clamp_float(raw_params.get("colorChangeThreshold"), 0.01, 0.25, 0.04)
@@ -333,8 +337,12 @@ class SafeScreenSampler:
         self.sw = 0
         self.sh = 0
         self.p_bits = ctypes.c_void_p()
-        self.row_stride = (cols * 3 + 3) & ~3
-        self.total_bytes = self.row_stride * rows
+        self.capture_width, self.capture_height = 96, 54
+        self.total_bytes = self.capture_width * self.capture_height * 3
+        self.user32.GetForegroundWindow.restype = wintypes.HWND
+        self.user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        self.user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+        self.scene_luma = 0.0
         self._init_gdi()
 
     def _attach_desktop(self):
@@ -377,8 +385,8 @@ class SafeScreenSampler:
 
         bmi = BITMAPINFO()
         bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        bmi.bmiHeader.biWidth = self.cols
-        bmi.bmiHeader.biHeight = -self.rows
+        bmi.bmiHeader.biWidth = self.capture_width
+        bmi.bmiHeader.biHeight = -self.capture_height
         bmi.bmiHeader.biPlanes = 1
         bmi.bmiHeader.biBitCount = 24
         bmi.bmiHeader.biCompression = 0
@@ -401,35 +409,39 @@ class SafeScreenSampler:
         self.sh = max(1, self.user32.GetSystemMetrics(1))
         self.hdc_screen = self.user32.GetDC(0)
 
-    def capture_grid(self):
-        cur_sw = self.user32.GetSystemMetrics(0)
-        cur_sh = self.user32.GetSystemMetrics(1)
-        if cur_sw > 0 and cur_sh > 0 and (cur_sw != self.sw or cur_sh != self.sh):
-            self.sw, self.sh = cur_sw, cur_sh
-
-        y0 = int(self.sh * 0.06)
-        cap_h = max(1, int(self.sh * 0.86))
-        ok = self.gdi32.StretchBlt(
-            self.hdc_mem, 0, 0, self.cols, self.rows,
-            self.hdc_screen, 0, y0, self.sw, cap_h, 0x00CC0020
-        )
-        if not ok:
-            self._reopen_dc()
-            self.gdi32.StretchBlt(
-                self.hdc_mem, 0, 0, self.cols, self.rows,
-                self.hdc_screen, 0, y0, self.sw, cap_h, 0x00CC0020
+    def _capture_pixels(self):
+        def copy_screen():
+            return self.gdi32.StretchBlt(
+                self.hdc_mem, 0, 0, self.capture_width, self.capture_height,
+                self.hdc_screen, 0, 0, self.sw, self.sh, 0x00CC0020,
             )
+
+        if not copy_screen():
+            self._reopen_dc()
+            if not copy_screen():
+                raise OSError("Screen capture failed")
         if not self.p_bits.value:
-            return [[(0, 0, 0) for _ in range(self.cols)] for _ in range(self.rows)]
+            raise OSError("Screen capture buffer unavailable")
+        self.gdi32.GdiFlush()
         raw = ctypes.string_at(self.p_bits.value, self.total_bytes)
-        grid = []
-        for r in range(self.rows):
-            base = r * self.row_stride
-            grid.append([
-                (raw[base + c * 3 + 2], raw[base + c * 3 + 1], raw[base + c * 3])
-                for c in range(self.cols)
-            ])
-        return grid
+        return np.frombuffer(raw, dtype=np.uint8).reshape(self.capture_height, self.capture_width, 3)[:, :, ::-1]
+
+    def capture_grid(self):
+        size = (self.user32.GetSystemMetrics(0), self.user32.GetSystemMetrics(1))
+        if min(size) > 0 and size != (self.sw, self.sh):
+            self._reopen_dc()
+        window = self.user32.GetForegroundWindow()
+        rect, origin = wintypes.RECT(), wintypes.POINT()
+        fullscreen = bool(
+            window and self.user32.GetClientRect(window, ctypes.byref(rect))
+            and self.user32.ClientToScreen(window, ctypes.byref(origin))
+            and abs(origin.x) <= 2 and abs(origin.y) <= 2
+            and abs(rect.right - self.sw) <= 2 and abs(rect.bottom - self.sh) <= 2
+        )
+        context = (self.sw, self.sh, window, fullscreen)
+        picture = MOVIE_CAPTURE.sample(context, self._capture_pixels)
+        self.scene_luma = picture.luma
+        return picture.grid(self.cols, self.rows)
 
     def close(self):
         try:
@@ -1698,7 +1710,8 @@ class AuraSyncBridgeController:
                     self.keybloom_input.set_enabled(self.kb is not None and self._accepts_keybloom_pulses())
                 preset = params.get("lightingPreset", "screen-sync")
                 definition = KEYBLOOM_PRESETS[preset]
-                pulse_lifetime = definition.get("heartDuration", 1)
+                pulse_speed = params["lightingSpeed"] if definition.get("pulseSpeed") else 1
+                pulse_lifetime = definition.get("heartDuration", 1) / pulse_speed
                 wired_heart = "wiredHeart" in definition and (
                     isinstance(self.kb, Evision98Keyboard)
                     or (self._is_swarm(self.kb) and self.kb.transport == "wired")
@@ -1764,9 +1777,18 @@ class AuraSyncBridgeController:
         last_mode = None
         last_transition_time = 0
         min_floor = 40
+        scene = SceneBrightness()
+        last_output = None
+        last_write = 0.0
+        previous_input = None
+        goal = None
+        transition_start = None
+        transition_from = None
+        wireless = getattr(kb, "transport", "") in ("2.4g", "bluetooth")
+        white_only = isinstance(kb, WhiteBacklitLaptopKeyboard)
 
         while not stop_event.is_set() and gen == self.generation:
-            t0 = time.time()
+            t0 = time.monotonic()
             with self.lock:
                 params = dict(self.params)
                 bright = self.brightness
@@ -1784,48 +1806,58 @@ class AuraSyncBridgeController:
 
             grid = sampler.capture_grid()
 
-            if zone_mode in ("5_zones", "7_zones"):
-                nz = 5 if zone_mode == "5_zones" else 7
-                bounds = [int(round(z * ncols / nz)) for z in range(nz + 1)]
-                zc = []
-                for z in range(nz):
-                    s, e = bounds[z], max(bounds[z] + 1, bounds[z + 1])
-                    cnt = max(1, (e - s) * 6)
-                    tr = sum(grid[r][c][0] for r in range(6) for c in range(s, e)) // cnt
-                    tg = sum(grid[r][c][1] for r in range(6) for c in range(s, e)) // cnt
-                    tb = sum(grid[r][c][2] for r in range(6) for c in range(s, e)) // cnt
-                    br, bg, bb = increase_brightness(tr, tg, tb, bf)
-                    sr, sg, sb = adjust_saturation(br, bg, bb, sf)
-                    if max(sr, sg, sb) < min_floor:
-                        sr, sg, sb = max(sr, min_floor), max(sg, min_floor), max(sb, min_floor)
-                    zc.append((sr, sg, sb))
-                target = [zc[min(nz - 1, int(c * nz / ncols))] for c in range(ncols)]
-            elif zone_mode == "2d_grid":
-                target = []
-                for c in range(ncols):
-                    col = []
-                    for r in range(6):
-                        pr, pg, pb = grid[r][c]
-                        br, bg, bb = increase_brightness(pr, pg, pb, bf)
-                        sr, sg, sb = adjust_saturation(br, bg, bb, sf)
-                        if max(sr, sg, sb) < min_floor:
-                            sr, sg, sb = max(sr, min_floor), max(sg, min_floor), max(sb, min_floor)
-                        col.append((sr, sg, sb))
-                    target.append(col)
-            else:
-                target = []
-                for c in range(ncols):
-                    tr = sum(grid[r][c][0] for r in range(6)) // 6
-                    tg = sum(grid[r][c][1] for r in range(6)) // 6
-                    tb = sum(grid[r][c][2] for r in range(6)) // 6
-                    br, bg, bb = increase_brightness(tr, tg, tb, bf)
-                    sr, sg, sb = adjust_saturation(br, bg, bb, sf)
-                    if max(sr, sg, sb) < min_floor:
-                        sr, sg, sb = max(sr, min_floor), max(sg, min_floor), max(sb, min_floor)
-                    target.append((sr, sg, sb))
+            level = scene.update(sampler.scene_luma, t0)
+            intensity = params.get("brightnessIntensity", 75) / 100 if params.get("brightnessSync") else 0
+            frame_interval = 0.10 if wireless else 0.065
+            keepalive = 0.45 if wireless else 1.0
+            if white_only and intensity:
+                # Drive the physical brightness steps from the filtered scene level.
+                white = round(255 * (level * intensity + (1 - intensity) * min(1, level * bf)))
+                output = (white, bright)
+                if output != last_output or self.custom_wake.is_set() or t0 - last_write >= keepalive:
+                    self.custom_wake.clear()
+                    if self._send_loq_scaled(kb, [(white,) * 3] * 4, bright, gen, stop_event):
+                        last_output, last_write = output, t0
+                stop_event.wait(max(0, frame_interval - (time.monotonic() - t0)))
+                continue
+
+            bright = round(bright * (1 - intensity * (1 - level)))
+            inputs = (grid, zone_mode, bf, sf, intensity)
+            if inputs != previous_input:
+                previous_input = inputs
+
+                # Separate exposure from hue so cuts to black use the filtered
+                # scene level instead of instantly applying a second brightness drop.
+                scene_peak = min(255, max(max(rgb) for row in grid for rgb in row) * bf)
+
+                def enhance(rgb):
+                    # A near-white pixel should not acquire a strong tint from the saturation boost.
+                    if max(rgb) - min(rgb) <= 5:
+                        value = min(255, round(sum(rgb) * bf / 3))
+                        color = (value,) * 3
+                    else:
+                        color = adjust_saturation(*increase_brightness(*rgb, bf), sf)
+                    peak = max(color)
+                    if scene_peak <= min_floor and intensity:
+                        return (round(min_floor + (255 - min_floor) * intensity),) * 3
+                    if not peak:
+                        return (min_floor,) * 3
+                    gain = 1 + intensity * (255 / scene_peak - 1)
+                    return tuple(min(255, round(channel * max(min_floor / peak, gain))) for channel in color)
+
+                if zone_mode == "2d_grid":
+                    target = [[enhance(row[c]) for row in grid] for c in range(ncols)]
+                else:
+                    count = {"5_zones": 5, "7_zones": 7}.get(zone_mode, ncols)
+                    bounds = [round(z * ncols / count) for z in range(count + 1)]
+                    target = []
+                    for left, right in zip(bounds, bounds[1:]):
+                        samples = [rgb for row in grid for rgb in row[left:right]]
+                        mean = tuple(sum(channel) // len(samples) for channel in zip(*samples))
+                        target.extend([enhance(mean)] * (right - left))
 
             def send_cols(cols):
-                self._emit_spatial(
+                return self._emit_spatial(
                     kb,
                     lambda r, c: cols[c][r] if zone_mode == "2d_grid" else cols[c],
                     lambda led: cols[min(ncols - 1, led // 8)][min(5, led % 8)] if zone_mode == "2d_grid" else cols[min(ncols - 1, led // 8)],
@@ -1834,44 +1866,41 @@ class AuraSyncBridgeController:
                     stop_event,
                 )
 
-            now_ms = int(time.time() * 1000)
+            # Advance at most one transition frame per capture. Slow HID writes
+            # never queue a burst of stale colors behind the next scene.
+            duration = steps * delay_s if steps > 1 else 0
             if current_colors is None or zone_mode != last_mode:
-                current_colors = target
+                current_colors = goal = target
                 last_mode = zone_mode
-                send_cols(current_colors)
-                last_transition_time = now_ms
-            else:
-                changed = zone_mode == "2d_grid"
-                if not changed:
-                    for i in range(ncols):
-                        dr = target[i][0] - current_colors[i][0]
-                        dg = target[i][1] - current_colors[i][1]
-                        db = target[i][2] - current_colors[i][2]
-                        if (dr * dr + dg * dg + db * db) > thresh_sq:
-                            changed = True
-                            break
+                last_transition_time = t0
+                transition_start = None
+            elif target != goal and (t0 - last_transition_time) * 1000 >= debounce_ms:
+                pairs = zip(target, goal)
+                if zone_mode == "2d_grid":
+                    pairs = ((a, b) for col, old in zip(target, goal) for a, b in zip(col, old))
+                if any(sum((a - b) ** 2 for a, b in zip(rgb, old)) > thresh_sq for rgb, old in pairs):
+                    transition_from, goal = current_colors, target
+                    transition_start = last_transition_time = t0
 
-                if changed and (now_ms - last_transition_time) >= debounce_ms:
-                    if zone_mode == "2d_grid" or steps == 1:
-                        current_colors = target
-                        send_cols(current_colors)
-                    else:
-                        for st in range(1, steps + 1):
-                            if stop_event.is_set() or gen != self.generation:
-                                return
-                            t = st / float(steps)
-                            step_cols = [interpolate_color_hsv(current_colors[i], target[i], t) for i in range(ncols)]
-                            send_cols(step_cols)
-                            if delay_s > 0:
-                                stop_event.wait(delay_s)
-                        current_colors = target
-                    last_transition_time = int(time.time() * 1000)
+            if transition_start is not None:
+                t = min(1, (t0 - transition_start + 0.065) / duration) if duration else 1
+                if t >= 1:
+                    current_colors = goal
+                    transition_start = None
+                elif zone_mode == "2d_grid":
+                    current_colors = [
+                        [interpolate_color_hsv(a, b, t) for a, b in zip(col, dest)]
+                        for col, dest in zip(transition_from, goal)
+                    ]
                 else:
-                    send_cols(current_colors)
+                    current_colors = [interpolate_color_hsv(a, b, t) for a, b in zip(transition_from, goal)]
 
-            rem = 0.065 - (time.time() - t0)
-            if rem > 0:
-                stop_event.wait(rem)
+            output = (current_colors, bright)
+            if output != last_output or t0 - last_write >= keepalive or self.custom_wake.is_set():
+                self.custom_wake.clear()
+                if send_cols(current_colors):
+                    last_output, last_write = output, t0
+            stop_event.wait(max(0, frame_interval - (time.monotonic() - t0)))
 
     def _loop_ambilight(self, kb, sampler, audio_tracker, ncols, gen, stop_event):
         current_grid = [[(0, 0, 0) for _ in range(ncols)] for _ in range(6)]

@@ -111,6 +111,8 @@ function KeyBloom({ c }: { c: KeyboardController }) {
   const lighting = c.keyBloomLighting;
   const active = keyBloomOutputPreset(lighting.preset, c.lightingOutput);
   const screen = lighting.preset === "screen-sync";
+  const ripple = lighting.preset === "ripples" ||
+    KEYBLOOM_PRESETS.some((preset) => preset.id === lighting.preset && preset.pulseSpeed);
   const laptopPreset = c.laptopLighting && keyBloomOutputPreset(lighting.preset, c.laptopLighting);
   const showLaptop = c.selectedDevice === "all" && c.laptopLighting && c.keyboardModel !== "lenovo_loq";
 
@@ -168,9 +170,9 @@ function KeyBloom({ c }: { c: KeyboardController }) {
       )}
       {screen ? <KeyBloomScreenControls c={c} /> : active?.pattern !== "off" && (
         <div className="parameters-grid mt-5">
-          {active?.pattern !== "solid" && !isReactiveKeyBloom(lighting.preset) && (
+          {active?.pattern !== "solid" && (ripple || !isReactiveKeyBloom(lighting.preset)) && (
             <RangeControl
-              label="Effect speed"
+              label={ripple ? "Ripple speed" : "Effect speed"}
               value={lighting.speed}
               min={0.25}
               max={3}
@@ -223,6 +225,22 @@ function KeyBloomScreenControls({ c }: { c: KeyboardController }) {
           { value: "grid", title: "2D Grid", subtitle: "6 × 21 matrix", icon: Grid3X3 },
         ]}
       />
+      <ToggleControl
+        label="Brightness sync"
+        value={c.keybloom.brightnessSync ?? true}
+        onChange={(brightnessSync) => c.setKeybloom((current) => ({ ...current, brightnessSync }))}
+      />
+      {(c.keybloom.brightnessSync ?? true) && (
+        <RangeControl
+          label="Sync intensity"
+          value={c.keybloom.brightnessIntensity ?? 75}
+          min={0}
+          max={100}
+          step={1}
+          unit="%"
+          onChange={(brightnessIntensity) => c.setKeybloom((current) => ({ ...current, brightnessIntensity }))}
+        />
+      )}
       <div className="parameters-grid">
         <RangeControl
           label="Brightness factor"

@@ -132,6 +132,7 @@ export function CalibrationDialog({
   }, [open, c.bridgeStatus.reachable, c.bridgeUrl]);
 
   const activeCal = profiles[target];
+  const whiteOnly = target === "loq" && c.isLaptopWhiteBacklit;
   const presets = target === "loq" ? LOQ_PRESET_LABELS : EXT_PRESET_LABELS;
 
   async function saveQueuedEdits(key: CalibrationTarget) {
@@ -237,7 +238,7 @@ export function CalibrationDialog({
               External Keyboard (USB / 2.4G / BT)
             </Button>
           </div>
-          {!c.live && (
+          {!whiteOnly && (
             <Button
               type="button"
               variant="outline"
@@ -247,109 +248,116 @@ export function CalibrationDialog({
               onClick={() => void testColor("#FFFFFF", "White")}
             >
               <Radio className="size-3.5 text-primary" />
-              Start Live White Test
+              Preview white for 8 seconds
             </Button>
           )}
         </div>
 
-        {target === "loq" && c.isLaptopWhiteBacklit && (
+        {whiteOnly && (
           <div className="flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-xs text-muted-foreground">
             <Sun className="size-4 shrink-0 text-primary" />
             <span>
               Laptop is currently in <strong className="text-foreground">White Backlit</strong>{" "}
-              mode; white luminance is driven directly. Switch to Force RGB in Bridge Settings to
-              tune 4-zone white balance.
+              mode. Screen Sync adjusts brightness using the available backlight levels.
             </span>
           </div>
         )}
 
-        <div className="space-y-4">
-          <div className="flex flex-wrap gap-1.5">
-            {presets.map((p) => (
-              <Button
-                key={p.key}
-                type="button"
-                variant="outline"
-                size="sm"
-                className="h-7 px-2.5 text-[11px]"
-                onClick={() => applyPatch({ preset: p.key })}
-              >
-                {p.label}
-              </Button>
-            ))}
-          </div>
-
-          <LoqColorWheel
-            calibration={activeCal}
-            onChangeGains={(gains) => applyPatch(gains)}
-            onTestWhite={() => {
-              if (!testing) void testColor("#FFFFFF", "White");
-            }}
-          />
-
-          <div className="space-y-2 rounded-xl border border-border bg-card p-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-[11px] font-medium text-foreground">
-                Test colors for 8 seconds
-              </span>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="h-7 px-2.5 text-[11px]"
-                disabled={testing}
-                onClick={() => void testColor("spectrum", "spectrum")}
-              >
-                All Colors Spectrum
-              </Button>
-            </div>
+        {!whiteOnly && (
+          <div className="space-y-4">
+            {target === "loq" && (
+              <p className="text-xs text-muted-foreground">
+                If white looks yellow, start the white test and lower red and green together.
+                Leave blue at 1.00. Adjustments save automatically for this laptop.
+              </p>
+            )}
             <div className="flex flex-wrap gap-1.5">
-              {CALIBRATION_TEST_SWATCHES.map((sw) => (
-                <button
-                  key={sw.hex}
+              {presets.map((p) => (
+                <Button
+                  key={p.key}
                   type="button"
-                  disabled={testing}
-                  onClick={() => void testColor(sw.hex, sw.label)}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-2 py-1 text-[11px] text-foreground transition-colors hover:border-primary/60"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 px-2.5 text-[11px]"
+                  onClick={() => applyPatch({ preset: p.key })}
                 >
-                  <span
-                    className="h-3 w-3 rounded-full border border-white/25"
-                    style={{ backgroundColor: sw.hex }}
-                  />
-                  {sw.label}
-                </button>
+                  {p.label}
+                </Button>
               ))}
             </div>
-          </div>
 
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <RangeControl
-              label="Contrast Gamma"
-              value={activeCal.gamma}
-              min={0.6}
-              max={2.8}
-              step={0.05}
-              digits={2}
-              onChange={(gamma) => applyPatch({ gamma })}
+            <LoqColorWheel
+              calibration={activeCal}
+              onChangeGains={(gains) => applyPatch(gains)}
+              onTestWhite={() => {
+                if (!testing) void testColor("#FFFFFF", "White");
+              }}
             />
-            <RangeControl
-              label="Chroma / Vividness"
-              value={activeCal.saturation}
-              min={0.5}
-              max={2.0}
-              step={0.05}
-              digits={2}
-              unit="×"
-              onChange={(saturation) => applyPatch({ saturation })}
-            />
-          </div>
 
-          {status[target] && (
-            <p className="font-mono text-[11px] text-primary" role="status">
-              {status[target]}
-            </p>
-          )}
-        </div>
+            <div className="space-y-2 rounded-xl border border-border bg-card p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-foreground">
+                  Test colors for 8 seconds
+                </span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 px-2.5 text-[11px]"
+                  disabled={testing}
+                  onClick={() => void testColor("spectrum", "spectrum")}
+                >
+                  All Colors Spectrum
+                </Button>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {CALIBRATION_TEST_SWATCHES.map((sw) => (
+                  <button
+                    key={sw.hex}
+                    type="button"
+                    disabled={testing}
+                    onClick={() => void testColor(sw.hex, sw.label)}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-2 py-1 text-[11px] text-foreground transition-colors hover:border-primary/60"
+                  >
+                    <span
+                      className="h-3 w-3 rounded-full border border-white/25"
+                      style={{ backgroundColor: sw.hex }}
+                    />
+                    {sw.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <RangeControl
+                label="Contrast Gamma"
+                value={activeCal.gamma}
+                min={0.6}
+                max={2.8}
+                step={0.05}
+                digits={2}
+                onChange={(gamma) => applyPatch({ gamma })}
+              />
+              <RangeControl
+                label="Chroma / Vividness"
+                value={activeCal.saturation}
+                min={0.5}
+                max={2.0}
+                step={0.05}
+                digits={2}
+                unit="×"
+                onChange={(saturation) => applyPatch({ saturation })}
+              />
+            </div>
+
+            {status[target] && (
+              <p className="font-mono text-[11px] text-primary" role="status">
+                {status[target]}
+              </p>
+            )}
+          </div>
+        )}
       </DialogContent>
     </Dialog>
   );
